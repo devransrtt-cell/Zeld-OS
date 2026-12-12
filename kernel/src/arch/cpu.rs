@@ -171,3 +171,13 @@ pub fn halt_forever() -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// Idle halt loop leaving interrupts enabled so timer and IPI interrupts wake the CPU.
+pub fn idle_loop() -> ! {
+    loop {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        halt();
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        core::hint::spin_loop();
+    }
+}

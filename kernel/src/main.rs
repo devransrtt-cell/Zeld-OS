@@ -10,9 +10,13 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use zeld_abi::BootInfo;
 use zeld_ipc::CapId;
-use zeld_kernel::arch::cpu::halt_forever;
+use zeld_kernel::acpi::madt::{HhdmReader, MadtInfo, parse_madt_from_rsdp};
+use zeld_kernel::arch::apic::{self, APIC_SPURIOUS_VECTOR, APIC_TIMER_VECTOR};
+use zeld_kernel::arch::cpu::{enable_interrupts, halt_forever, idle_loop};
 use zeld_kernel::arch::gdt::CpuGdt;
-use zeld_kernel::arch::idt;
+use zeld_kernel::arch::idt::{self, TrapFrame};
+use zeld_kernel::arch::percpu::{self, PerCpuData};
+use zeld_kernel::arch::smp;
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
 use zeld_kernel::serial;
@@ -102,8 +106,71 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
     drop(vec);
     drop(boxed);
 
+    // Parse ACPI MADT for Local APIC, I/O APIC, and SMP topology.
+    let acpi_reader = HhdmReader {
+        hhdm_offset: info.hhdm_offset,
+    };
+    let madt = match parse_madt_from_rsdp(&acpi_reader, info.rsdp_phys) {
+        Ok(m) => {
+            kprintln!(
+                "[zeld-kernel] ACPI MADT: lapic=0x{:x} cpus={} ioapics={} isos={}",
+                m.local_apic_addr,
+                m.enabled_cpu_count(),
+                m.io_apics.len(),
+                m.overrides.len()
+            );
+            m
+        }
+        Err(err) => {
+            kprintln!("[zeld-kernel] ACPI MADT fallback ({err:?}): single LAPIC at 0xFEE00000");
+            MadtInfo {
+                local_apic_addr: 0xFEE0_0000,
+                pcat_compat: true,
+                local_apics: Vec::new(),
+                io_apics: Vec::new(),
+                overrides: Vec::new(),
+            }
+        }
+    };
+
+    // Register APIC timer & spurious handlers before enabling APIC/interrupts.
+    idt::register_trap_handler(APIC_TIMER_VECTOR, apic_timer_handler);
+    idt::register_trap_handler(APIC_SPURIOUS_VECTOR, apic_spurious_handler);
+
+    let (bsp_apic_id, ioapic_redirs) = apic::init_bsp(&madt);
+    let bsp_percpu = PerCpuData::new_boxed(0, bsp_apic_id);
+    bsp_percpu.kernel_stack_top = rsp_now;
+    // SAFETY: `bsp_percpu` is `'static` and unique for BSP (`cpu_index = 0`).
+    unsafe {
+        percpu::install_on_current_cpu(bsp_percpu);
+        percpu::register_cpu(bsp_percpu);
+    }
+
+    let online_cpus = smp::bring_up_aps(&madt, bsp_apic_id, info.hhdm_offset);
+    kprintln!(
+        "[zeld-kernel] APIC+SMP ready: bsp_apic={} ioapic_redirs={} online_cpus={}",
+        bsp_apic_id,
+        ioapic_redirs,
+        online_cpus
+    );
+
+    apic::start_local_timer(APIC_TIMER_VECTOR);
+    enable_interrupts();
+
     kprintln!("ZELD_OK");
-    halt_forever()
+    idle_loop()
+}
+
+fn apic_timer_handler(frame: &mut TrapFrame) -> u64 {
+    if let Some(cpu) = percpu::current() {
+        let _ = cpu.record_tick();
+    }
+    apic::send_eoi();
+    core::ptr::from_mut(frame) as u64
+}
+
+fn apic_spurious_handler(frame: &mut TrapFrame) -> u64 {
+    core::ptr::from_mut(frame) as u64
 }
 
 #[inline]
