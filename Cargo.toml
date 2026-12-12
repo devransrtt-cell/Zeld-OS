@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "boot",
+    "kernel",
+    "libs/zeld-abi",
+    "libs/zeld-ipc",
+    "libs/zeld-alloc",
+]
+default-members = [
+    "xtask",
+    "libs/zeld-abi",
+    "libs/zeld-ipc",
+    "libs/zeld-alloc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Zeld OS Contributors"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

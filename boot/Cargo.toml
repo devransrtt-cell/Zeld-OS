@@ -1,0 +1,24 @@
+[package]
+name = "zeld-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "zeld_boot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zeld-boot"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+zeld-abi = { path = "../libs/zeld-abi" }
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+uefi = "0.42.0"
+
+[lints]
+workspace = true
