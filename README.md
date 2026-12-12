@@ -21,7 +21,7 @@ Zeld OS is an original, clean-room `x86_64` microkernel operating system written
 ```sh
 cargo xtask build       # Build UEFI bootloader & populate target/esp/EFI/BOOT/BOOTX64.EFI
 cargo xtask run         # Boot Zeld OS in QEMU with OVMF
-cargo xtask qemu-test   # Headless QEMU boot test waiting for ZELD_OK on COM1 (30s timeout)
+cargo xtask qemu-test   # Headless QEMU -smp 4 boot test waiting for ZELD_KERNEL_OK cpus=4 on COM1
 cargo xtask check       # Run rustfmt, clippy (-D warnings), unit tests, and cargo-deny (if installed)
 ```
 

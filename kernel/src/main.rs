@@ -182,7 +182,7 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         online_cpus
     );
 
-    kprintln!("ZELD_OK");
+    kprintln!("ZELD_KERNEL_OK cpus={}", online_cpus);
     idle_loop()
 }
 

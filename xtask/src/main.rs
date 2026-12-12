@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 const UEFI_TARGET: &str = "x86_64-unknown-uefi";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
+const QEMU_SMP_CPUS: usize = 4;
 const QEMU_TIMEOUT: Duration = Duration::from_secs(30);
-const SERIAL_MARKER: &str = "ZELD_OK";
+const SERIAL_MARKER: &str = "ZELD_KERNEL_OK cpus=4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
@@ -253,6 +254,8 @@ fn cmd_run(root: &Path, release: bool) -> Result<(), String> {
         .args([
             "-machine",
             "q35",
+            "-smp",
+            "4",
             "-m",
             "256M",
             "-drive",
@@ -300,6 +303,8 @@ fn cmd_qemu_test(root: &Path, release: bool) -> Result<(), String> {
             "-no-reboot",
             "-machine",
             "q35",
+            "-smp",
+            "4",
             "-m",
             "256M",
             "-drive",
@@ -328,7 +333,7 @@ fn cmd_qemu_test(root: &Path, release: bool) -> Result<(), String> {
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
     thread::spawn(move || pump_stream(stderr, err_tx));
 
-    let mut matcher = MarkerMatcher::new(SERIAL_MARKER);
+    let mut matcher = KernelOkMatcher::new(QEMU_SMP_CPUS);
     let mut captured = String::new();
     let deadline = Instant::now() + QEMU_TIMEOUT;
 
@@ -607,35 +612,28 @@ fn find_ovmf(qemu_path: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-struct MarkerMatcher {
-    needle: Vec<u8>,
-    tail: Vec<u8>,
+struct KernelOkMatcher {
+    prefix: Vec<u8>,
+    buf: Vec<u8>,
 }
 
-impl MarkerMatcher {
-    fn new(needle: &str) -> Self {
+impl KernelOkMatcher {
+    fn new(expected_cpus: usize) -> Self {
         Self {
-            needle: needle.as_bytes().to_vec(),
-            tail: Vec::new(),
+            prefix: format!("ZELD_KERNEL_OK cpus={expected_cpus}").into_bytes(),
+            buf: Vec::new(),
         }
     }
 
     fn push(&mut self, chunk: &[u8]) -> bool {
-        if self.needle.is_empty() {
-            return true;
-        }
-        self.tail.extend_from_slice(chunk);
-        if self
-            .tail
-            .windows(self.needle.len())
-            .any(|win| win == self.needle.as_slice())
-        {
-            return true;
-        }
-        let keep = self.needle.len().saturating_sub(1);
-        if self.tail.len() > keep {
-            let drain_len = self.tail.len() - keep;
-            self.tail.drain(..drain_len);
+        self.buf.extend_from_slice(chunk);
+        while let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line = &self.buf[..nl_pos];
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            if trimmed == self.prefix.as_slice() {
+                return true;
+            }
+            self.buf.drain(..=nl_pos);
         }
         false
     }
@@ -670,12 +668,14 @@ mod tests {
 
     #[test]
     fn marker_matcher_handles_split_serial_chunks() {
-        let mut matcher = MarkerMatcher::new("ZELD_OK");
-        assert!(!matcher.push(b"[zeld-boot] booting...\r\nZELD_"));
-        assert!(matcher.push(b"OK\r\n"));
+        let mut matcher = KernelOkMatcher::new(4);
+        assert!(!matcher.push(b"[zeld-kernel] booting...\r\nZELD_KERNEL_"));
+        assert!(!matcher.push(b"OK cpus=4"));
+        assert!(matcher.push(b"\r\n"));
 
-        let mut miss = MarkerMatcher::new("ZELD_OK");
-        assert!(!miss.push(b"ZELD_FAIL\r\n"));
+        let mut wrong_cpus = KernelOkMatcher::new(4);
+        assert!(!wrong_cpus.push(b"ZELD_KERNEL_OK cpus=1\r\n"));
+        assert!(!wrong_cpus.push(b"ZELD_KERNEL_OK cpus=40\r\n"));
     }
 
     #[test]
