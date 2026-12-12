@@ -130,7 +130,7 @@ mod native {
     pub fn yield_now() {
         // SAFETY: `YIELD_VECTOR` (48) is registered in the global IDT.
         unsafe {
-            core::arch::asm!("int 48", options(nostack, preserves_flags));
+            core::arch::asm!("int 48", options(preserves_flags));
         }
     }
 

@@ -69,11 +69,12 @@ impl Thread {
     }
 }
 
-/// Per-CPU FIFO round-robin run queue with dedicated idle fallback and deferred retirement.
+/// Per-CPU FIFO round-robin run queue with dedicated idle fallback, blocking, and deferred retirement.
 pub struct CpuRunQueue {
     current: Option<Thread>,
     idle: Option<Thread>,
     ready: VecDeque<Thread>,
+    blocked: Vec<Thread>,
     retired: Vec<Thread>,
 }
 
@@ -85,6 +86,7 @@ impl CpuRunQueue {
             current: None,
             idle: None,
             ready: VecDeque::new(),
+            blocked: Vec::new(),
             retired: Vec::new(),
         }
     }
@@ -100,6 +102,26 @@ impl CpuRunQueue {
     pub fn push_ready(&mut self, mut thread: Thread) {
         thread.state = ThreadState::Ready;
         self.ready.push_back(thread);
+    }
+
+    /// Marks the currently running non-idle thread as [`ThreadState::Blocked`].
+    pub fn mark_current_blocked(&mut self) {
+        if let Some(curr) = self.current.as_mut()
+            && !curr.is_idle
+        {
+            curr.state = ThreadState::Blocked;
+        }
+    }
+
+    /// Wakes a blocked thread by `id`, moving it back to the ready queue.
+    pub fn wake_thread(&mut self, id: ThreadId) -> bool {
+        if let Some(pos) = self.blocked.iter().position(|t| t.id == id) {
+            let mut t = self.blocked.swap_remove(pos);
+            t.state = ThreadState::Ready;
+            self.ready.push_back(t);
+            return true;
+        }
+        false
     }
 
     /// Marks the currently running non-idle thread as [`ThreadState::Exited`].
@@ -123,10 +145,13 @@ impl CpuRunQueue {
         self.ready.len()
     }
 
+    /// Returns the number of blocked threads owned by this CPU's queue.
+    #[must_use]
+    pub fn blocked_len(&self) -> usize {
+        self.blocked.len()
+    }
+
     /// Pops retired (exited) threads that are no longer running on any CPU stack.
-    ///
-    /// Note: The thread that *just* exited on this tick is excluded until the CPU
-    /// switches away from its stack (`take_retired` drains previously retired threads).
     pub fn take_retired(&mut self) -> Vec<Thread> {
         core::mem::take(&mut self.retired)
     }
@@ -141,7 +166,6 @@ impl CpuRunQueue {
 
         let next = match curr.state {
             ThreadState::Exited => {
-                // Only switch off `curr`'s stack; keep `curr` in `retired` to be freed later.
                 let replacement = self
                     .ready
                     .pop_front()
@@ -150,11 +174,15 @@ impl CpuRunQueue {
                 self.retired.push(curr);
                 replacement
             }
-            ThreadState::Blocked => self
-                .idle
-                .take()
-                .or_else(|| self.ready.pop_front())
-                .unwrap_or(curr),
+            ThreadState::Blocked => {
+                let replacement = self
+                    .ready
+                    .pop_front()
+                    .or_else(|| self.idle.take())
+                    .expect("CPU run queue missing idle fallback");
+                self.blocked.push(curr);
+                replacement
+            }
             ThreadState::Running | ThreadState::Ready => {
                 if let Some(next_ready) = self.ready.pop_front() {
                     if curr.is_idle {
@@ -166,7 +194,6 @@ impl CpuRunQueue {
                     }
                     next_ready
                 } else {
-                    // Nothing else ready: keep running current thread without stack swap.
                     curr.state = ThreadState::Running;
                     curr.ticks_run = curr.ticks_run.saturating_add(1);
                     let id = curr.id;
@@ -191,7 +218,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_robin_rotates_threads_and_falls_back_to_idle() {
+    fn round_robin_rotates_blocks_wakes_and_falls_back_to_idle() {
         let mut rq = CpuRunQueue::empty();
         rq.init_idle(ThreadId(0));
 
@@ -210,18 +237,25 @@ mod tests {
         assert_eq!(rq.schedule_step(0x3080), Some((ThreadId(3), 0x4000)));
         assert_eq!(rq.schedule_step(0x4080), Some((ThreadId(1), 0x2080)));
 
-        // Mark t1 exited: switches to t2 and places t1 in retired (not re-queued).
-        rq.mark_current_exited();
-        assert_eq!(rq.schedule_step(0x2090), Some((ThreadId(2), 0x3080)));
-        let retired = rq.take_retired();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(retired[0].id, ThreadId(1));
+        // Block t1: prioritizes ready t2 (not idle) and keeps t1 in blocked list.
+        rq.mark_current_blocked();
+        assert_eq!(rq.schedule_step(0x2088), Some((ThreadId(2), 0x3080)));
+        assert_eq!(rq.blocked_len(), 1);
+        assert!(rq.wake_thread(ThreadId(1)));
+        assert_eq!(rq.blocked_len(), 0);
 
-        // Exit t2 and t3 -> CPU returns cleanly to idle with its last saved RSP (0x1010).
+        // Rotate t2 -> t3 -> woken t1 -> t2.
+        assert_eq!(rq.schedule_step(0x3088), Some((ThreadId(3), 0x4080)));
+        assert_eq!(rq.schedule_step(0x4088), Some((ThreadId(1), 0x2088)));
+        assert_eq!(rq.schedule_step(0x2090), Some((ThreadId(2), 0x3088)));
+
+        // Exit all 3 threads -> retired properly and CPU returns to idle.
         rq.mark_current_exited();
-        assert_eq!(rq.schedule_step(0x3090), Some((ThreadId(3), 0x4080)));
+        assert_eq!(rq.schedule_step(0x3090), Some((ThreadId(3), 0x4088)));
         rq.mark_current_exited();
-        assert_eq!(rq.schedule_step(0x4090), Some((ThreadId(0), 0x1010)));
-        assert_eq!(rq.take_retired().len(), 2);
+        assert_eq!(rq.schedule_step(0x4090), Some((ThreadId(1), 0x2090)));
+        rq.mark_current_exited();
+        assert_eq!(rq.schedule_step(0x2098), Some((ThreadId(0), 0x1010)));
+        assert_eq!(rq.take_retired().len(), 3);
     }
 }
