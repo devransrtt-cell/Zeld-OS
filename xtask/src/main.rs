@@ -1,5 +1,7 @@
 //! Build, QEMU runner, headless boot verification, and CI check automation for Zeld OS.
 
+mod image;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -14,6 +16,7 @@ const UEFI_TARGET: &str = "x86_64-unknown-uefi";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const QEMU_SMP_CPUS: usize = 4;
 const QEMU_TIMEOUT: Duration = Duration::from_secs(30);
+const VBOX_TIMEOUT: Duration = Duration::from_secs(45);
 const SERIAL_MARKER: &str = "ZELD_KERNEL_OK cpus=4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,8 @@ enum Task {
     Build { release: bool },
     Run { release: bool },
     QemuTest { release: bool },
+    VboxRun { release: bool },
+    VboxTest { release: bool },
     Check,
     Help,
 }
@@ -66,6 +71,8 @@ where
         "build" => Ok(Task::Build { release }),
         "run" => Ok(Task::Run { release }),
         "qemu-test" => Ok(Task::QemuTest { release }),
+        "vbox-run" => Ok(Task::VboxRun { release }),
+        "vbox-test" => Ok(Task::VboxTest { release }),
         "check" if !release => Ok(Task::Check),
         "check" => Err("`check` does not take `--release`".to_owned()),
         "help" | "--help" | "-h" => Ok(Task::Help),
@@ -84,6 +91,8 @@ COMMANDS:
     build [--release]       Build zeld-boot (UEFI) and zeld-kernel, stage BOOTX64.EFI
     run [--release]         Build and boot Zeld OS interactively in QEMU + OVMF
     qemu-test [--release]   Headless QEMU boot test waiting for {SERIAL_MARKER} (30s timeout)
+    vbox-run [--release]    Build GPT+FAT32 VDI and boot Zeld OS in VirtualBox GUI
+    vbox-test [--release]   Headless VirtualBox UEFI boot test waiting for {SERIAL_MARKER} (45s timeout)
     check                   Run rustfmt, clippy (-D warnings), unit tests, and cargo-deny
     help                    Show this help message"
     );
@@ -95,6 +104,8 @@ fn dispatch(task: Task) -> Result<(), String> {
         Task::Build { release } => cmd_build(&root, release).map(|_| ()),
         Task::Run { release } => cmd_run(&root, release),
         Task::QemuTest { release } => cmd_qemu_test(&root, release),
+        Task::VboxRun { release } => cmd_vbox_run(&root, release),
+        Task::VboxTest { release } => cmd_vbox_test(&root, release),
         Task::Check => cmd_check(&root),
         Task::Help => {
             print_usage();
@@ -250,7 +261,9 @@ fn cmd_run(root: &Path, release: bool) -> Result<(), String> {
     );
     let esp_arg = format!("format=raw,file=fat:rw:{}", esp_root.to_string_lossy());
 
-    let status = Command::new(&qemu)
+    let mut cmd = Command::new(&qemu);
+    prepend_dir_to_path(&mut cmd, qemu.parent());
+    let status = cmd
         .args([
             "-machine",
             "q35",
@@ -292,7 +305,9 @@ fn cmd_qemu_test(root: &Path, release: bool) -> Result<(), String> {
     );
     let esp_arg = format!("format=raw,file=fat:rw:{}", esp_root.to_string_lossy());
 
-    let mut child = Command::new(&qemu)
+    let mut cmd = Command::new(&qemu);
+    prepend_dir_to_path(&mut cmd, qemu.parent());
+    let mut child = cmd
         .args([
             "-display",
             "none",
@@ -375,11 +390,296 @@ fn cmd_qemu_test(root: &Path, release: bool) -> Result<(), String> {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|_| "unknown".to_owned());
                 let stderr_log = drain_bytes(&err_rx);
+                let cfg_hint = if status.contains("0xc0000409") {
+                    "\nHint: Windows Control Flow Guard (CFG) can terminate QEMU TCG with 0xc0000409. Use `cargo xtask vbox-test` (VirtualBox) or add a CFG exception for qemu-system-x86_64.exe."
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "QEMU serial stream closed (status {status}) without `{SERIAL_MARKER}`.\n--- serial ---\n{captured}\n--- stderr ---\n{stderr_log}"
+                    "QEMU serial stream closed (status {status}) without `{SERIAL_MARKER}`.{cfg_hint}\n--- serial ---\n{captured}\n--- stderr ---\n{stderr_log}"
                 ));
             }
         }
+    }
+}
+
+fn prepend_dir_to_path(cmd: &mut Command, dir: Option<&Path>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    if let Ok(joined) = env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+fn find_vboxmanage() -> Result<PathBuf, String> {
+    if let Some(custom) = env::var_os("ZELD_VBOXMANAGE") {
+        let p = PathBuf::from(&custom);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "ZELD_VBOXMANAGE points to `{}`, which does not exist",
+            p.display()
+        ));
+    }
+
+    let exe_name = if cfg!(windows) {
+        "VBoxManage.exe"
+    } else {
+        "VBoxManage"
+    };
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let candidates: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe",
+            r"C:\Program Files (x86)\Oracle\VirtualBox\VBoxManage.exe",
+        ]
+    } else {
+        &["/usr/bin/VBoxManage", "/usr/local/bin/VBoxManage"]
+    };
+
+    for candidate in candidates {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    Err(format!(
+        "VirtualBox (`{exe_name}`) was not found.\n\
+         - Windows install: winget install Oracle.VirtualBox\n\
+         - Or set ZELD_VBOXMANAGE=/path/to/{exe_name}"
+    ))
+}
+
+fn run_vbox(vbox: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(vbox)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to launch `{}`: {err}", vbox.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "VBoxManage {:?} failed ({}):\n{}\n{}",
+            args,
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_vbox_ignore(vbox: &Path, args: &[&str]) {
+    let _ = Command::new(vbox)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn cleanup_vbox_vm(vbox: &Path, vm_name: &str, vdi_path: &Path) {
+    run_vbox_ignore(vbox, &["controlvm", vm_name, "poweroff"]);
+    thread::sleep(Duration::from_millis(300));
+    run_vbox_ignore(
+        vbox,
+        &[
+            "storageattach",
+            vm_name,
+            "--storagectl",
+            "SATA",
+            "--port",
+            "0",
+            "--device",
+            "0",
+            "--medium",
+            "none",
+        ],
+    );
+    run_vbox_ignore(vbox, &["unregistervm", vm_name, "--delete"]);
+    if let Some(vdi_str) = vdi_path.to_str() {
+        run_vbox_ignore(vbox, &["closemedium", "disk", vdi_str, "--delete"]);
+    }
+    let _ = fs::remove_file(vdi_path);
+}
+
+fn prepare_vbox_vm(
+    root: &Path,
+    release: bool,
+    vm_name: &str,
+    serial_log: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let esp_root = cmd_build(root, release)?;
+    let vbox = find_vboxmanage()?;
+
+    let boot_efi = esp_root.join("EFI").join("BOOT").join("BOOTX64.EFI");
+    let kernel_elf = esp_root.join("EFI").join("ZELD").join("KERNEL.ELF");
+    let img_path = root.join("target").join("zeld.img");
+    let vdi_path = root.join("target").join("zeld.vdi");
+
+    println!(
+        "[xtask] Building GPT + FAT32 ESP image ({})",
+        img_path.display()
+    );
+    image::write_esp_disk_image(&boot_efi, &kernel_elf, &img_path)?;
+
+    cleanup_vbox_vm(&vbox, vm_name, &vdi_path);
+    let _ = fs::remove_file(serial_log);
+
+    let img_str = img_path.to_string_lossy().into_owned();
+    let vdi_str = vdi_path.to_string_lossy().into_owned();
+    let log_str = serial_log.to_string_lossy().into_owned();
+
+    println!(
+        "[xtask] Converting raw image to VirtualBox VDI ({})",
+        vdi_path.display()
+    );
+    run_vbox(
+        &vbox,
+        &["convertfromraw", &img_str, &vdi_str, "--format", "VDI"],
+    )?;
+
+    run_vbox(
+        &vbox,
+        &[
+            "createvm",
+            "--name",
+            vm_name,
+            "--ostype",
+            "Other_64",
+            "--register",
+        ],
+    )?;
+    run_vbox(
+        &vbox,
+        &[
+            "modifyvm",
+            vm_name,
+            "--firmware",
+            "efi",
+            "--cpus",
+            "4",
+            "--memory",
+            "512",
+            "--acpi",
+            "on",
+            "--ioapic",
+            "on",
+            "--apic",
+            "on",
+            "--chipset",
+            "ich9",
+            "--graphicscontroller",
+            "vmsvga",
+            "--uart1",
+            "0x3F8",
+            "4",
+            "--uartmode1",
+            "file",
+            &log_str,
+        ],
+    )?;
+    run_vbox(
+        &vbox,
+        &[
+            "storagectl",
+            vm_name,
+            "--name",
+            "SATA",
+            "--add",
+            "sata",
+            "--controller",
+            "IntelAhci",
+            "--portcount",
+            "1",
+            "--bootable",
+            "on",
+        ],
+    )?;
+    run_vbox(
+        &vbox,
+        &[
+            "storageattach",
+            vm_name,
+            "--storagectl",
+            "SATA",
+            "--port",
+            "0",
+            "--device",
+            "0",
+            "--type",
+            "hdd",
+            "--medium",
+            &vdi_str,
+        ],
+    )?;
+
+    Ok((vbox, vdi_path))
+}
+
+fn cmd_vbox_run(root: &Path, release: bool) -> Result<(), String> {
+    let serial_log = root.join("target").join("vbox-run-serial.log");
+    let (vbox, _vdi) = prepare_vbox_vm(root, release, "ZeldOS", &serial_log)?;
+    println!("[xtask] Starting VirtualBox GUI VM `ZeldOS`...");
+    println!("[xtask] COM1 serial log: {}", serial_log.display());
+    run_vbox(&vbox, &["startvm", "ZeldOS", "--type", "gui"])?;
+    Ok(())
+}
+
+fn cmd_vbox_test(root: &Path, release: bool) -> Result<(), String> {
+    let serial_log = root.join("target").join("vbox-test-serial.log");
+    let (vbox, _vdi) = prepare_vbox_vm(root, release, "ZeldTest", &serial_log)?;
+
+    println!(
+        "[xtask] Starting headless VirtualBox UEFI boot test (timeout: {}s)",
+        VBOX_TIMEOUT.as_secs()
+    );
+    run_vbox(&vbox, &["startvm", "ZeldTest", "--type", "headless"])?;
+
+    let mut matcher = KernelOkMatcher::new(QEMU_SMP_CPUS);
+    let mut read_offset = 0usize;
+    let mut captured = String::new();
+    let deadline = Instant::now() + VBOX_TIMEOUT;
+
+    loop {
+        if let Ok(bytes) = fs::read(&serial_log)
+            && bytes.len() > read_offset
+        {
+            let chunk = &bytes[read_offset..];
+            read_offset = bytes.len();
+            captured.push_str(&String::from_utf8_lossy(chunk));
+            if matcher.push(chunk) {
+                run_vbox_ignore(&vbox, &["controlvm", "ZeldTest", "poweroff"]);
+                println!("[xtask] vbox-test PASSED: observed `{SERIAL_MARKER}` on COM1");
+                println!("--- COM1 serial ---\n{captured}");
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            run_vbox_ignore(&vbox, &["controlvm", "ZeldTest", "poweroff"]);
+            return Err(format!(
+                "timed out after {}s waiting for `{SERIAL_MARKER}` on VirtualBox COM1.\n--- serial ---\n{captured}",
+                VBOX_TIMEOUT.as_secs()
+            ));
+        }
+
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -517,10 +817,10 @@ fn find_qemu() -> Result<PathBuf, String> {
 
     let common_candidates: &[&str] = if cfg!(windows) {
         &[
-            r"C:\Program Files\qemu\qemu-system-x86_64.exe",
-            r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
             r"C:\msys64\ucrt64\bin\qemu-system-x86_64.exe",
             r"C:\msys64\mingw64\bin\qemu-system-x86_64.exe",
+            r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+            r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
         ]
     } else {
         &[
@@ -660,6 +960,14 @@ mod tests {
         assert_eq!(
             parse_args(["qemu-test".to_owned()]),
             Ok(Task::QemuTest { release: false })
+        );
+        assert_eq!(
+            parse_args(["vbox-run".to_owned()]),
+            Ok(Task::VboxRun { release: false })
+        );
+        assert_eq!(
+            parse_args(["vbox-test".to_owned()]),
+            Ok(Task::VboxTest { release: false })
         );
         assert_eq!(parse_args(["check".to_owned()]), Ok(Task::Check));
         assert!(parse_args(["check".to_owned(), "--release".to_owned()]).is_err());
