@@ -5,6 +5,7 @@
 pub mod acpi;
 pub mod arch;
 pub mod mm;
+pub mod sched;
 pub mod serial;
 pub mod sync;
 

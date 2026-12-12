@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use zeld_abi::BootInfo;
 use zeld_ipc::CapId;
 use zeld_kernel::acpi::madt::{HhdmReader, MadtInfo, parse_madt_from_rsdp};
@@ -19,6 +20,7 @@ use zeld_kernel::arch::percpu::{self, PerCpuData};
 use zeld_kernel::arch::smp;
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
+use zeld_kernel::sched;
 use zeld_kernel::serial;
 use zeld_kernel::sync::IrqSpinLock;
 use zeld_kernel::{kprintln, kprintln_unlocked};
@@ -30,6 +32,7 @@ struct AlignedStack([u8; DOUBLE_FAULT_STACK_SIZE]);
 
 static BSP_GDT: IrqSpinLock<CpuGdt> = IrqSpinLock::new(CpuGdt::new());
 static mut BSP_DF_STACK: AlignedStack = AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
+static WORKER_CHECKINS: AtomicUsize = AtomicUsize::new(0);
 
 /// Kernel entry point invoked by `zeld-boot` after `ExitBootServices`.
 ///
@@ -133,8 +136,10 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         }
     };
 
-    // Register APIC timer & spurious handlers before enabling APIC/interrupts.
-    idt::register_trap_handler(APIC_TIMER_VECTOR, apic_timer_handler);
+    // Initialize per-CPU run queues & register timer/yield/spurious handlers before SMP bring-up.
+    sched::init_run_queues();
+    idt::register_trap_handler(APIC_TIMER_VECTOR, sched::on_timer_tick);
+    idt::register_trap_handler(sched::YIELD_VECTOR, sched::on_yield_trap);
     idt::register_trap_handler(APIC_SPURIOUS_VECTOR, apic_spurious_handler);
 
     let (bsp_apic_id, ioapic_redirs) = apic::init_bsp(&madt);
@@ -154,19 +159,37 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         online_cpus
     );
 
+    // Spawn per-CPU kernel worker threads and start preemptive APIC timer on BSP.
+    for cpu_idx in 0..online_cpus {
+        let _ = sched::spawn_on_cpu(cpu_idx, "kworker", kernel_worker_thread, cpu_idx);
+    }
+
     apic::start_local_timer(APIC_TIMER_VECTOR);
     enable_interrupts();
+
+    // Wait briefly for each CPU's kernel thread to execute at least one quantum.
+    for _ in 0..200 {
+        if WORKER_CHECKINS.load(Ordering::Acquire) >= online_cpus {
+            break;
+        }
+        sched::yield_now();
+        apic::pit_delay_ms(1);
+    }
+    kprintln!(
+        "[zeld-kernel] Scheduler active: worker_checkins={}/{} online_cpus={}",
+        WORKER_CHECKINS.load(Ordering::Acquire),
+        online_cpus,
+        online_cpus
+    );
 
     kprintln!("ZELD_OK");
     idle_loop()
 }
 
-fn apic_timer_handler(frame: &mut TrapFrame) -> u64 {
-    if let Some(cpu) = percpu::current() {
-        let _ = cpu.record_tick();
-    }
-    apic::send_eoi();
-    core::ptr::from_mut(frame) as u64
+fn kernel_worker_thread(_arg: usize) -> ! {
+    WORKER_CHECKINS.fetch_add(1, Ordering::AcqRel);
+    sched::yield_now();
+    sched::exit_current_thread()
 }
 
 fn apic_spurious_handler(frame: &mut TrapFrame) -> u64 {
