@@ -3,84 +3,121 @@
 #![no_std]
 #![no_main]
 
-mod serial;
+extern crate alloc;
 
-use core::fmt::Write as _;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use serial::{COM1_PORT, SerialPort};
-use zeld_abi::{BootInfo, MemoryRegionKind};
-use zeld_alloc::BumpRegion;
+use zeld_abi::BootInfo;
 use zeld_ipc::CapId;
+use zeld_kernel::arch::cpu::halt_forever;
+use zeld_kernel::arch::gdt::CpuGdt;
+use zeld_kernel::arch::idt;
+use zeld_kernel::kprintln;
+use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
+use zeld_kernel::mm::{frame, heap, paging};
+use zeld_kernel::serial;
+use zeld_kernel::sync::IrqSpinLock;
+
+const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
+
+#[repr(C, align(16))]
+struct AlignedStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+
+static BSP_GDT: IrqSpinLock<CpuGdt> = IrqSpinLock::new(CpuGdt::new());
+static mut BSP_DF_STACK: AlignedStack = AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
 
 /// Kernel entry point invoked by `zeld-boot` after `ExitBootServices`.
 ///
 /// # Safety
 ///
-/// If non-null, `boot_info` must point to a valid, properly aligned
-/// [`BootInfo`] structure mapped in the kernel address space.
+/// `boot_info` must point to a valid, properly aligned [`BootInfo`] structure
+/// mapped in the higher-half kernel address space.
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
-    let mut com1 = SerialPort::new(COM1_PORT);
-    com1.init();
-    let _ = writeln!(
-        com1,
-        "[zeld-kernel] Zeld OS microkernel entered higher-half"
-    );
+    serial::init();
+    kprintln!("[zeld-kernel] Zeld OS microkernel starting");
 
     if boot_info.is_null() {
-        let _ = writeln!(com1, "[zeld-kernel] ERROR: null BootInfo pointer");
-        halt_loop();
+        kprintln!("[zeld-kernel] FATAL: null BootInfo pointer");
+        halt_forever();
     }
 
     // SAFETY: Bootloader guarantees `boot_info` points to an initialized, aligned `BootInfo`.
     let info = unsafe { &*boot_info };
     if !info.has_valid_magic() {
-        let _ = writeln!(
-            com1,
-            "[zeld-kernel] ERROR: invalid BootInfo magic=0x{:x}",
+        kprintln!(
+            "[zeld-kernel] FATAL: invalid BootInfo magic=0x{:x}",
             info.magic
         );
-        halt_loop();
+        halt_forever();
     }
 
-    // SAFETY: `memory_map_phys` and `memory_map_len` were populated by `zeld-boot` and
-    // mapped via `hhdm_offset`.
-    let regions = unsafe { info.memory_map() };
-    let usable_bytes: u64 = regions
-        .iter()
-        .filter(|r| r.kind == MemoryRegionKind::Usable)
-        .map(|r| r.len)
-        .sum();
+    // Initialize BSP GDT + TSS (with dedicated IST1 double-fault stack) and IDT.
+    let rsp_now = current_rsp();
+    // SAFETY: `BSP_DF_STACK` is static, 16-byte aligned, and exclusively used for BSP IST1.
+    let df_top = (&raw const BSP_DF_STACK).cast::<u8>() as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
+    // SAFETY: `BSP_GDT` is static and remains mapped across the kernel's lifetime.
+    unsafe {
+        BSP_GDT.lock().init_and_load(rsp_now, df_top);
+    }
+    idt::init_and_load_bsp();
+    kprintln!("[zeld-kernel] GDT+TSS (IST1=0x{:x}) and IDT loaded", df_top);
 
-    let _ = writeln!(
-        com1,
-        "[zeld-kernel] BootInfo ok: regions={} usable_mib={} rsdp=0x{:x} fb={:?}",
-        regions.len(),
-        usable_bytes / (1024 * 1024),
-        info.rsdp_phys,
-        info.framebuffer().map(|fb| (fb.width, fb.height, fb.addr))
+    // Initialize bitmap physical frame allocator from UEFI memory map.
+    // SAFETY: `info.memory_map()` and HHDM are active and valid.
+    let (total_frames, free_frames) = unsafe { frame::init(info) };
+    kprintln!(
+        "[zeld-kernel] Frame allocator ready: total_frames={} free_frames={} ({} MiB free)",
+        total_frames,
+        free_frames,
+        (free_frames * 4) / 1024
     );
 
-    let _ = BumpRegion::new(0, 0);
-    let _ = CapId(0);
-    let _ = writeln!(com1, "ZELD_OK");
+    // Build permanent 4-level higher-half W^X page tables and switch CR3.
+    let pml4_phys = paging::init_kernel_paging(info);
+    kprintln!(
+        "[zeld-kernel] 4-level higher-half paging active cr3=0x{:x}",
+        pml4_phys
+    );
 
-    halt_loop()
+    // Initialize global kernel heap (`zeld-alloc`) and verify dynamic allocations.
+    // SAFETY: `KERNEL_HEAP_BASE..+KERNEL_HEAP_SIZE` was mapped by `init_kernel_paging`.
+    unsafe {
+        heap::init(KERNEL_HEAP_BASE as usize, KERNEL_HEAP_SIZE as usize);
+    }
+    let boxed = Box::new(CapId(0x42));
+    let mut vec = Vec::with_capacity(16);
+    for i in 0..16u64 {
+        vec.push(i * i);
+    }
+    let (heap_total, heap_free) = heap::stats();
+    kprintln!(
+        "[zeld-kernel] Heap ready: total={} KiB free={} KiB test_cap={} vec_sum={}",
+        heap_total / 1024,
+        heap_free / 1024,
+        boxed.0,
+        vec.iter().sum::<u64>()
+    );
+    drop(vec);
+    drop(boxed);
+
+    kprintln!("ZELD_OK");
+    halt_forever()
 }
 
-fn halt_loop() -> ! {
-    loop {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: `hlt` idles the CPU until the next interrupt without touching memory.
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
+#[inline]
+fn current_rsp() -> u64 {
+    let rsp: u64;
+    // SAFETY: Reading current stack pointer is side-effect free.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
     }
+    rsp
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    let mut com1 = SerialPort::new(COM1_PORT);
-    let _ = writeln!(com1, "[zeld-kernel] PANIC: {info}");
-    halt_loop()
+    kprintln!("[zeld-kernel] PANIC: {info}");
+    halt_forever()
 }

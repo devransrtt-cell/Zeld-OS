@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+name = "zeld_kernel"
+path = "src/lib.rs"
+
 [[bin]]
 name = "zeld-kernel"
 path = "src/main.rs"

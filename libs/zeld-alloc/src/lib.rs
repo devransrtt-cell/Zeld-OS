@@ -1,6 +1,9 @@
-//! Physical and early-boot memory allocation primitives for Zeld OS.
+//! Physical and heap memory allocation primitives for Zeld OS.
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod frame;
+pub mod heap;
 
 /// Simple monotonic bump region tracker over an address interval `[base, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+zeld-abi = { version = "0.1.0", path = "../zeld-abi" }
+
 [lints]
 workspace = true

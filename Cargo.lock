@@ -137,6 +137,9 @@ version = "0.1.0"
 [[package]]
 name = "zeld-alloc"
 version = "0.1.0"
+dependencies = [
+ "zeld-abi",
+]
 
 [[package]]
 name = "zeld-boot"

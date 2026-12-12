@@ -1,11 +1,46 @@
-//! Bare-metal COM1 (`0x3F8`) UART serial port driver for `zeld-kernel`.
+//! Bare-metal COM1 (`0x3F8`) UART serial port driver and logging macros for `zeld-kernel`.
 
-use core::fmt;
+use crate::sync::IrqSpinLock;
+use core::fmt::{self, Write as _};
 
 /// Standard PC COM1 I/O base port.
 pub const COM1_PORT: u16 = 0x3F8;
 
 const MAX_TX_WAIT_SPINS: usize = 100_000;
+
+/// Global interrupt-safe COM1 logger.
+pub static SERIAL: IrqSpinLock<SerialPort> = IrqSpinLock::new(SerialPort::new(COM1_PORT));
+
+/// Initializes the global COM1 serial port.
+pub fn init() {
+    SERIAL.lock().init();
+}
+
+/// Prints formatted arguments to COM1.
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments<'_>) {
+    let mut serial = SERIAL.lock();
+    let _ = serial.write_fmt(args);
+}
+
+/// Prints to COM1 without a trailing newline.
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => {
+        $crate::serial::_print(format_args!($($arg)*))
+    };
+}
+
+/// Prints to COM1 with a trailing newline.
+#[macro_export]
+macro_rules! kprintln {
+    () => {
+        $crate::kprint!("\n")
+    };
+    ($($arg:tt)*) => {
+        $crate::kprint!("{}\n", format_args!($($arg)*))
+    };
+}
 
 /// Polling 16550 UART serial port writer.
 pub struct SerialPort {
@@ -17,6 +52,12 @@ impl SerialPort {
     #[must_use]
     pub const fn new(base: u16) -> Self {
         Self { base }
+    }
+
+    /// Returns the configured UART I/O base port.
+    #[must_use]
+    pub const fn base(&self) -> u16 {
+        self.base
     }
 
     /// Initializes the UART controller to 115200 baud, 8N1, FIFO enabled.
@@ -51,6 +92,7 @@ impl SerialPort {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline]
     fn outb(&self, offset: u16, val: u8) {
         let port = self.base + offset;
@@ -65,6 +107,7 @@ impl SerialPort {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline]
     fn inb(&self, offset: u16) -> u8 {
         let port = self.base + offset;
@@ -79,6 +122,14 @@ impl SerialPort {
             );
         }
         val
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    fn outb(&self, _offset: u16, _val: u8) {}
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    fn inb(&self, _offset: u16) -> u8 {
+        0x20
     }
 }
 

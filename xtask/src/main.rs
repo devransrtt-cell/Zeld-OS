@@ -456,12 +456,7 @@ fn cmd_check(root: &Path) -> Result<(), String> {
         ],
         "Linting zeld-kernel (x86_64-unknown-none)",
     )?;
-    run_step(
-        root,
-        &cargo,
-        &["test", "--workspace", "--exclude", "zeld-kernel"],
-        "Running unit tests",
-    )?;
+    run_step(root, &cargo, &["test", "--workspace"], "Running unit tests")?;
 
     let has_deny = Command::new(&cargo)
         .args(["deny", "--version"])
