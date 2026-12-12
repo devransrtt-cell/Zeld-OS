@@ -58,7 +58,7 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         regions.len(),
         usable_bytes / (1024 * 1024),
         info.rsdp_phys,
-        info.framebuffer.map(|fb| (fb.width, fb.height, fb.addr))
+        info.framebuffer().map(|fb| (fb.width, fb.height, fb.addr))
     );
 
     let _ = BumpRegion::new(0, 0);

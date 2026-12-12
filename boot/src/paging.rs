@@ -17,6 +17,7 @@ const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 pub enum PagingError {
     OutOfPoolPages,
     UnalignedAddress,
+    AddressOverflow,
     ConflictingMapping,
 }
 
@@ -98,8 +99,14 @@ impl BootPageTables {
         phys_start: u64,
         len: u64,
     ) -> Result<(), PagingError> {
-        if !virt_start.is_multiple_of(PAGE_2M) || !phys_start.is_multiple_of(PAGE_2M) {
+        if !virt_start.is_multiple_of(PAGE_2M)
+            || !phys_start.is_multiple_of(PAGE_2M)
+            || !len.is_multiple_of(PAGE_2M)
+        {
             return Err(PagingError::UnalignedAddress);
+        }
+        if virt_start.checked_add(len).is_none() || phys_start.checked_add(len).is_none() {
+            return Err(PagingError::AddressOverflow);
         }
         let mut offset = 0u64;
         while offset < len {
@@ -113,8 +120,11 @@ impl BootPageTables {
             let pd_phys = self.ensure_child(pdpt_phys, pdpt_idx)?;
             // SAFETY: `pd_phys` was created inside `self.pool`.
             let pd = unsafe { self.pool.table_at(pd_phys) };
-            let entry = (p & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
-            pd[pd_idx] = entry;
+            let existing = pd[pd_idx];
+            if (existing & PTE_PRESENT) != 0 && (existing & PTE_HUGE) == 0 {
+                return Err(PagingError::ConflictingMapping);
+            }
+            pd[pd_idx] = (p & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
             offset += PAGE_2M;
         }
         Ok(())
@@ -133,6 +143,9 @@ impl BootPageTables {
         {
             return Err(PagingError::UnalignedAddress);
         }
+        if virt_start.checked_add(len).is_none() || phys_start.checked_add(len).is_none() {
+            return Err(PagingError::AddressOverflow);
+        }
         let mut offset = 0u64;
         while offset < len {
             let v = virt_start + offset;
@@ -147,6 +160,9 @@ impl BootPageTables {
             let pt_phys = self.ensure_child(pd_phys, pd_idx)?;
             // SAFETY: `pt_phys` was created inside `self.pool`.
             let pt = unsafe { self.pool.table_at(pt_phys) };
+            if (pt[pt_idx] & PTE_PRESENT) != 0 {
+                return Err(PagingError::ConflictingMapping);
+            }
             pt[pt_idx] = (p & PTE_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE;
             offset += PAGE_4K;
         }
@@ -242,7 +258,6 @@ mod tests {
         let mut backing = vec![AlignedPage([0u8; 4096]); 32];
         let base_ptr = backing.as_mut_ptr().cast::<u8>();
         let base_phys = 0x1000_0000u64;
-        // Simulate identity-like offset translation using local buffer offset.
         // SAFETY: `backing` is 4096-byte aligned and uniquely owned for this test.
         let pool = unsafe { PageTablePool::new(base_phys, base_ptr, 32) }.expect("aligned pool");
         let mut pt = BootPageTables::new(pool).expect("pml4");
@@ -257,5 +272,54 @@ mod tests {
         assert_eq!(pt.translate(HHDM_OFFSET + 0x20_1234), Some(0x20_1234));
         assert_eq!(pt.translate(KERNEL_VIRT_BASE + 0x1050), Some(0x0040_1050));
         assert_eq!(pt.translate(KERNEL_VIRT_BASE + 0x4000), None);
+    }
+
+    #[test]
+    fn rejects_unaligned_overflow_conflict_and_oom() {
+        let mut backing = vec![AlignedPage([0u8; 4096]); 16];
+        let base_ptr = backing.as_mut_ptr().cast::<u8>();
+        let base_phys = 0x2000_0000u64;
+        // SAFETY: `backing` is 4096-byte aligned and uniquely owned for this test.
+        let pool = unsafe { PageTablePool::new(base_phys, base_ptr, 16) }.expect("aligned pool");
+        let mut pt = BootPageTables::new(pool).expect("pml4");
+
+        assert_eq!(
+            pt.map_range_2m(0, 0, PAGE_4K),
+            Err(PagingError::UnalignedAddress)
+        );
+        assert_eq!(
+            pt.map_range_2m(PAGE_4K, 0, PAGE_2M),
+            Err(PagingError::UnalignedAddress)
+        );
+        assert_eq!(
+            pt.map_range_2m(u64::MAX - PAGE_2M + 1, 0, PAGE_2M),
+            Err(PagingError::AddressOverflow)
+        );
+
+        // Map 4 KiB inside first 2 MiB, then try to map 2 MiB over it -> ConflictingMapping.
+        pt.map_range_4k(0, 0, PAGE_4K).expect("4k mapping");
+        assert_eq!(
+            pt.map_range_2m(0, 0, PAGE_2M),
+            Err(PagingError::ConflictingMapping)
+        );
+
+        // Reverse: map 2 MiB at 0x20_0000, then try 4 KiB inside it -> ConflictingMapping.
+        pt.map_range_2m(PAGE_2M, PAGE_2M, PAGE_2M)
+            .expect("2m mapping");
+        assert_eq!(
+            pt.map_range_4k(PAGE_2M, PAGE_2M, PAGE_4K),
+            Err(PagingError::ConflictingMapping)
+        );
+
+        // Tiny pool with 1 page (only enough for PML4) exhausts on first map.
+        let mut tiny = vec![AlignedPage([0u8; 4096]); 1];
+        // SAFETY: `tiny` is 4096-byte aligned and uniquely owned for this test.
+        let tiny_pool =
+            unsafe { PageTablePool::new(0x3000_0000, tiny.as_mut_ptr().cast(), 1) }.unwrap();
+        let mut tiny_pt = BootPageTables::new(tiny_pool).expect("pml4 fits");
+        assert_eq!(
+            tiny_pt.map_range_4k(0, 0, PAGE_4K),
+            Err(PagingError::OutOfPoolPages)
+        );
     }
 }

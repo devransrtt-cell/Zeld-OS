@@ -26,7 +26,8 @@ const KERNEL_ELF_PATH: &uefi::CStr16 = cstr16!("\\EFI\\ZELD\\KERNEL.ELF");
 const PAGE_SIZE: usize = 4096;
 const STACK_PAGES: usize = 16; // 64 KiB kernel boot stack
 const MMAP_PAGES: usize = 8; // 32 KiB (~1365 MemoryRegion entries)
-const PT_POOL_PAGES: usize = 128; // 512 KiB page-table pool
+const KERNEL_MEMORY_TYPE: MemoryType = MemoryType::custom(0x8000_0000);
+const PT_POOL_PAGES: usize = 256; // 1 MiB page-table pool
 const MAX_HHDM_MAP_PHYS: u64 = 64 * GIB;
 
 #[repr(C, align(8))]
@@ -150,6 +151,8 @@ fn main() -> Status {
             MemoryRegionKind::Usable
                 | MemoryRegionKind::BootloaderReclaimable
                 | MemoryRegionKind::AcpiReclaimable
+                | MemoryRegionKind::AcpiNvs
+                | MemoryRegionKind::KernelAndModules
         ) && let Some(end) = desc.phys_start.checked_add(len)
         {
             max_phys = max_phys.max(end);
@@ -168,14 +171,14 @@ fn main() -> Status {
     let mut page_tables = BootPageTables::new(pool).expect("PML4 allocation");
 
     page_tables
-        .map_range_2m(0, 0, 4 * GIB)
+        .map_range_2m(0, 0, hhdm_span)
         .expect("identity map");
     page_tables
         .map_range_2m(HHDM_OFFSET, 0, hhdm_span)
         .expect("hhdm map");
 
     if let Some(fb) = framebuffer {
-        let fb_end = fb.addr.saturating_add(fb.size as u64);
+        let fb_end = fb.addr.saturating_add(fb.size);
         if fb_end > hhdm_span {
             let start_2m = align_down_2m(fb.addr);
             if let Some(end_2m) = align_up_2m(fb_end) {
@@ -196,7 +199,7 @@ fn main() -> Status {
     info.kernel_size = kernel.image_size;
     info.rsdp_phys = rsdp_phys;
     info.memory_map_phys = mmap_phys;
-    info.memory_map_len = region_count;
+    info.memory_map_len = region_count as u64;
 
     let boot_info_phys = boot_info_ptr as u64;
     // SAFETY: `boot_info_ptr` is a uniquely owned, 4 KiB-aligned page.
@@ -291,7 +294,7 @@ fn load_kernel_elf(_serial: &mut SerialPort) -> uefi::Result<LoadedKernel> {
     let kernel_pages = image_size.div_ceil(PAGE_SIZE);
     let kernel_ptr = boot::allocate_pages(
         AllocateType::MaxAddress(0xFFFF_FFFF),
-        MemoryType::LOADER_DATA,
+        KERNEL_MEMORY_TYPE,
         kernel_pages,
     )?;
 
@@ -336,6 +339,9 @@ fn find_rsdp_phys() -> u64 {
 }
 
 fn classify_uefi_memory(ty: MemoryType) -> MemoryRegionKind {
+    if ty == KERNEL_MEMORY_TYPE {
+        return MemoryRegionKind::KernelAndModules;
+    }
     match ty {
         MemoryType::CONVENTIONAL => MemoryRegionKind::Usable,
         MemoryType::LOADER_CODE
@@ -394,12 +400,13 @@ fn init_gop_and_render(serial: &mut SerialPort) -> uefi::Result<Option<Framebuff
             let mut fb = gop.frame_buffer();
             let info = FramebufferInfo {
                 addr: fb.as_mut_ptr() as u64,
-                size: fb.size(),
-                width,
-                height,
-                stride,
+                size: fb.size() as u64,
+                width: width as u64,
+                height: height as u64,
+                stride: stride as u64,
                 format,
                 bitmask,
+                _reserved: 0,
             };
             // SAFETY: UEFI GOP guarantees the framebuffer pointer and byte size
             // remain valid while boot services are active and no mode change occurs.

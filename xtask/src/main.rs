@@ -200,9 +200,39 @@ fn cmd_build(root: &Path, release: bool) -> Result<PathBuf, String> {
             kernel_dst.display()
         )
     })?;
+    verify_kernel_elf_header(&kernel_dst)?;
     println!("[xtask] Staged {}", kernel_dst.display());
 
     Ok(esp_root)
+}
+
+fn verify_kernel_elf_header(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path)
+        .map_err(|err| format!("failed to read `{}` for ELF check: {err}", path.display()))?;
+    validate_elf64_static_x86_64(&bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn validate_elf64_static_x86_64(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 64 {
+        return Err("kernel ELF smaller than 64 bytes".to_owned());
+    }
+    if bytes[0..4] != [0x7F, b'E', b'L', b'F'] {
+        return Err("invalid ELF magic".to_owned());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("expected 64-bit little-endian ELF".to_owned());
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != 2 {
+        return Err(format!("expected ET_EXEC (2), found e_type={e_type}"));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != 62 {
+        return Err(format!(
+            "expected EM_X86_64 (62), found e_machine={e_machine}"
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_run(root: &Path, release: bool) -> Result<(), String> {
@@ -659,5 +689,19 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         pump_stream(empty, tx);
         assert_eq!(drain_bytes(&rx), "");
+    }
+
+    #[test]
+    fn validates_static_x86_64_elf_header() {
+        let mut hdr = vec![0u8; 64];
+        hdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        hdr[4] = 2;
+        hdr[5] = 1;
+        hdr[16..18].copy_from_slice(&2u16.to_le_bytes());
+        hdr[18..20].copy_from_slice(&62u16.to_le_bytes());
+        assert!(validate_elf64_static_x86_64(&hdr).is_ok());
+
+        hdr[16..18].copy_from_slice(&3u16.to_le_bytes());
+        assert!(validate_elf64_static_x86_64(&hdr).is_err());
     }
 }

@@ -38,18 +38,39 @@ pub struct PixelBitmask {
 #[repr(C)]
 pub struct FramebufferInfo {
     pub addr: u64,
-    pub size: usize,
-    pub width: usize,
-    pub height: usize,
-    pub stride: usize,
+    pub size: u64,
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
     pub format: PixelFormat,
     pub bitmask: PixelBitmask,
+    pub _reserved: u32,
 }
 
 impl FramebufferInfo {
+    /// Returns a zeroed placeholder [`FramebufferInfo`] for use when no framebuffer is present.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            addr: 0,
+            size: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: PixelFormat::Rgb,
+            bitmask: PixelBitmask {
+                red: 0,
+                green: 0,
+                blue: 0,
+                reserved: 0,
+            },
+            _reserved: 0,
+        }
+    }
+
     /// Returns the total byte size of one scanline assuming 4 bytes per pixel.
     #[must_use]
-    pub const fn pitch_bytes(&self) -> Option<usize> {
+    pub const fn pitch_bytes(&self) -> Option<u64> {
         self.stride.checked_mul(4)
     }
 
@@ -118,7 +139,7 @@ impl MemoryRegion {
     }
 }
 
-/// Top-level boot information structure passed to `zeld-kernel`.
+/// Top-level boot information structure passed to `zeld-kernel` using strict C ABI layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct BootInfo {
@@ -129,14 +150,20 @@ pub struct BootInfo {
     pub kernel_size: u64,
     pub rsdp_phys: u64,
     pub memory_map_phys: u64,
-    pub memory_map_len: usize,
-    pub framebuffer: Option<FramebufferInfo>,
+    pub memory_map_len: u64,
+    pub has_framebuffer: u32,
+    pub _pad: u32,
+    pub framebuffer: FramebufferInfo,
 }
 
 impl BootInfo {
     /// Creates an empty [`BootInfo`] populated with [`ZELD_BOOT_MAGIC`] and [`HHDM_OFFSET`].
     #[must_use]
     pub const fn new(framebuffer: Option<FramebufferInfo>) -> Self {
+        let (has_framebuffer, fb) = match framebuffer {
+            Some(fb) => (1, fb),
+            None => (0, FramebufferInfo::empty()),
+        };
         Self {
             magic: ZELD_BOOT_MAGIC,
             hhdm_offset: HHDM_OFFSET,
@@ -146,7 +173,9 @@ impl BootInfo {
             rsdp_phys: 0,
             memory_map_phys: 0,
             memory_map_len: 0,
-            framebuffer,
+            has_framebuffer,
+            _pad: 0,
+            framebuffer: fb,
         }
     }
 
@@ -154,6 +183,16 @@ impl BootInfo {
     #[must_use]
     pub const fn has_valid_magic(&self) -> bool {
         self.magic == ZELD_BOOT_MAGIC
+    }
+
+    /// Returns the framebuffer descriptor if the bootloader provided one.
+    #[must_use]
+    pub const fn framebuffer(&self) -> Option<FramebufferInfo> {
+        if self.has_framebuffer != 0 {
+            Some(self.framebuffer)
+        } else {
+            None
+        }
     }
 
     /// Converts a physical address to its higher-half direct-map virtual address.
@@ -176,8 +215,11 @@ impl BootInfo {
         let Some(virt) = self.phys_to_virt(self.memory_map_phys) else {
             return &[];
         };
+        let Ok(len) = usize::try_from(self.memory_map_len) else {
+            return &[];
+        };
         // SAFETY: Caller guarantees `memory_map_phys.. + memory_map_len` is valid and mapped.
-        unsafe { core::slice::from_raw_parts(virt as *const MemoryRegion, self.memory_map_len) }
+        unsafe { core::slice::from_raw_parts(virt as *const MemoryRegion, len) }
     }
 }
 
@@ -192,6 +234,7 @@ mod tests {
         assert_eq!(info.magic, 0x5A45_4C44_424F_4F54);
         assert_eq!(info.hhdm_offset, HHDM_OFFSET);
         assert_eq!(info.phys_to_virt(0x1000), Some(HHDM_OFFSET + 0x1000));
+        assert!(info.framebuffer().is_none());
     }
 
     #[test]
@@ -213,9 +256,13 @@ mod tests {
             stride: 1024,
             format: PixelFormat::Bgr,
             bitmask: PixelBitmask::default(),
+            _reserved: 0,
         };
         assert!(valid.is_valid());
         assert_eq!(valid.pitch_bytes(), Some(4096));
+
+        let info = BootInfo::new(Some(valid));
+        assert_eq!(info.framebuffer(), Some(valid));
 
         let bad_stride = FramebufferInfo {
             stride: 640,

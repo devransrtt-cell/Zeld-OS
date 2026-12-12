@@ -89,12 +89,24 @@ impl LinearFramebuffer {
         if !info.is_valid() || !info.addr.is_multiple_of(4) {
             return None;
         }
+        let Ok(pixel_capacity) = usize::try_from(info.size / 4) else {
+            return None;
+        };
+        let Ok(width) = usize::try_from(info.width) else {
+            return None;
+        };
+        let Ok(height) = usize::try_from(info.height) else {
+            return None;
+        };
+        let Ok(stride) = usize::try_from(info.stride) else {
+            return None;
+        };
         Some(Self {
             base: info.addr as *mut u32,
-            pixel_capacity: info.size / 4,
-            width: info.width,
-            height: info.height,
-            stride: info.stride,
+            pixel_capacity,
+            width,
+            height,
+            stride,
             format: info.format,
             bitmask: info.bitmask,
         })
