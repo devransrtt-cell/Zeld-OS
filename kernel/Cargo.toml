@@ -11,9 +11,9 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-zeld-abi = { path = "../libs/zeld-abi" }
-zeld-alloc = { path = "../libs/zeld-alloc" }
-zeld-ipc = { path = "../libs/zeld-ipc" }
+zeld-abi = { version = "0.1.0", path = "../libs/zeld-abi" }
+zeld-alloc = { version = "0.1.0", path = "../libs/zeld-alloc" }
+zeld-ipc = { version = "0.1.0", path = "../libs/zeld-ipc" }
 
 [lints]
 workspace = true

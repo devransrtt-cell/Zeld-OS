@@ -15,7 +15,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-zeld-abi = { path = "../libs/zeld-abi" }
+zeld-abi = { version = "0.1.0", path = "../libs/zeld-abi" }
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 uefi = "0.42.0"

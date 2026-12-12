@@ -177,6 +177,31 @@ fn cmd_build(root: &Path, release: bool) -> Result<PathBuf, String> {
     })?;
     println!("[xtask] Staged {}", efi_dst.display());
 
+    let kernel_src = root
+        .join("target")
+        .join(KERNEL_TARGET)
+        .join(profile_dir)
+        .join("zeld-kernel");
+    if !kernel_src.is_file() {
+        return Err(format!(
+            "expected kernel ELF binary not found at `{}`",
+            kernel_src.display()
+        ));
+    }
+
+    let zeld_dir = esp_root.join("EFI").join("ZELD");
+    fs::create_dir_all(&zeld_dir)
+        .map_err(|err| format!("failed to create `{}`: {err}", zeld_dir.display()))?;
+    let kernel_dst = zeld_dir.join("KERNEL.ELF");
+    fs::copy(&kernel_src, &kernel_dst).map_err(|err| {
+        format!(
+            "failed to copy `{}` to `{}`: {err}",
+            kernel_src.display(),
+            kernel_dst.display()
+        )
+    })?;
+    println!("[xtask] Staged {}", kernel_dst.display());
+
     Ok(esp_root)
 }
 

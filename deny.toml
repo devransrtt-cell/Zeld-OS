@@ -19,6 +19,10 @@ allow = [
     "ISC",
     "Unicode-3.0",
 ]
+exceptions = [
+    # Transitive dependency of uefi v0.42.0.
+    { allow = ["MPL-2.0"], crate = "ucs2" },
+]
 confidence-threshold = 0.8
 
 [bans]
