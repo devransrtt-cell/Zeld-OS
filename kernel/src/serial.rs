@@ -16,10 +16,17 @@ pub fn init() {
     SERIAL.lock().init();
 }
 
-/// Prints formatted arguments to COM1.
+/// Prints formatted arguments to COM1 under `SERIAL` lock.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
     let mut serial = SERIAL.lock();
+    let _ = serial.write_fmt(args);
+}
+
+/// Prints formatted arguments directly to COM1 without locking (for panic/fatal exception paths).
+#[doc(hidden)]
+pub fn _print_unlocked(args: fmt::Arguments<'_>) {
+    let mut serial = SerialPort::new(COM1_PORT);
     let _ = serial.write_fmt(args);
 }
 
@@ -39,6 +46,17 @@ macro_rules! kprintln {
     };
     ($($arg:tt)*) => {
         $crate::kprint!("{}\n", format_args!($($arg)*))
+    };
+}
+
+/// Prints to COM1 without acquiring `SERIAL` (safe inside fatal exception / panic handlers).
+#[macro_export]
+macro_rules! kprintln_unlocked {
+    () => {
+        $crate::serial::_print_unlocked(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::serial::_print_unlocked(format_args!("{}\n", format_args!($($arg)*)))
     };
 }
 

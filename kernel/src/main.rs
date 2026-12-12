@@ -13,11 +13,11 @@ use zeld_ipc::CapId;
 use zeld_kernel::arch::cpu::halt_forever;
 use zeld_kernel::arch::gdt::CpuGdt;
 use zeld_kernel::arch::idt;
-use zeld_kernel::kprintln;
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
 use zeld_kernel::serial;
 use zeld_kernel::sync::IrqSpinLock;
+use zeld_kernel::{kprintln, kprintln_unlocked};
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 
@@ -118,6 +118,6 @@ fn current_rsp() -> u64 {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    kprintln!("[zeld-kernel] PANIC: {info}");
+    kprintln_unlocked!("[zeld-kernel] PANIC: {info}");
     halt_forever()
 }

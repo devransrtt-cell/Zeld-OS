@@ -6,3 +6,6 @@ pub mod arch;
 pub mod mm;
 pub mod serial;
 pub mod sync;
+
+/// Re-exports core ABI capability handle type for kernel subsystems.
+pub use zeld_ipc::CapId;

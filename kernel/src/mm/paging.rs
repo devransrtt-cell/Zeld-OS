@@ -384,17 +384,19 @@ pub fn init_kernel_paging(info: &BootInfo) -> u64 {
     if let Some(fb) = info.framebuffer() {
         let fb_end = fb.addr.saturating_add(fb.size);
         if fb_end > hhdm_span {
-            let start_2m = fb.addr & !(PAGE_2M - 1);
+            let start_2m = fb.addr.max(hhdm_span) & !(PAGE_2M - 1);
             let end_2m = align_up_2m(fb_end);
-            aspace
-                .map_range_2m(
-                    &mut frame_src,
-                    info.hhdm_offset + start_2m,
-                    start_2m,
-                    end_2m - start_2m,
-                    hhdm_flags.union(PageFlags::WRITE_THROUGH),
-                )
-                .expect("failed to map framebuffer");
+            if end_2m > start_2m {
+                aspace
+                    .map_range_2m(
+                        &mut frame_src,
+                        info.hhdm_offset + start_2m,
+                        start_2m,
+                        end_2m - start_2m,
+                        hhdm_flags.union(PageFlags::WRITE_THROUGH),
+                    )
+                    .expect("failed to map framebuffer");
+            }
         }
     }
 

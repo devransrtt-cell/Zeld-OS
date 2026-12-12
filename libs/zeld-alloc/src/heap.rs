@@ -340,7 +340,7 @@ fn save_and_disable_irq() -> u64 {
             "pop {flags}",
             "cli",
             flags = out(reg) rflags,
-            options(nomem, preserves_flags)
+            options(preserves_flags)
         );
     }
     rflags

@@ -20,6 +20,8 @@ SECTIONS {
     .data ALIGN(4K) : {
         __data_start = .;
         *(.data .data.*)
+        *(.got .got.*)
+        *(.got.plt .got.plt.*)
     }
 
     .bss ALIGN(4K) : {

@@ -116,7 +116,7 @@ impl IdtTable {
             IdtEntry::new(handler, KERNEL_CODE_SELECTOR, ist, type_attr);
     }
 
-    /// Returns a read-only reference to an IDT entry.
+    /// Returns a read-only copy of an IDT entry.
     #[must_use]
     pub const fn entry(&self, vector: u8) -> IdtEntry {
         self.entries[vector as usize]
@@ -146,6 +146,10 @@ static IRQ_HANDLERS: [AtomicU64; IDT_ENTRIES] = [const { AtomicU64::new(0) }; ID
 
 /// Registers a dynamic handler for interrupt `vector` (`32..=255`).
 pub fn register_trap_handler(vector: u8, handler: TrapHandler) {
+    assert!(
+        vector >= 32,
+        "exception vectors 0..=31 cannot be overwritten"
+    );
     IRQ_HANDLERS[usize::from(vector)].store(handler as usize as u64, Ordering::Release);
 }
 
@@ -184,9 +188,8 @@ pub const fn exception_name(vector: u64) -> &'static str {
 extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) -> u64 {
     let vec = frame.vector;
     if vec < 32 {
-        // Handle breakpoint cleanly so diagnostic tests can trigger `int3` if desired.
         if vec == 3 {
-            crate::kprintln!(
+            crate::kprintln_unlocked!(
                 "[zeld-kernel] #BP at rip=0x{:016x} rsp=0x{:016x}",
                 frame.rip,
                 frame.rsp
@@ -198,7 +201,7 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) -> u64 {
         } else {
             0
         };
-        crate::kprintln!(
+        crate::kprintln_unlocked!(
             "\n[zeld-kernel] EXCEPTION {} (vec={}) err=0x{:x} rip=0x{:016x} cs=0x{:x} rflags=0x{:x} rsp=0x{:016x} cr2=0x{:016x}",
             exception_name(vec),
             vec,
@@ -276,161 +279,93 @@ mod native {
         );
     }
 
-    macro_rules! isr_no_err {
-        ($name:ident, $vec:expr) => {
-            #[unsafe(naked)]
-            unsafe extern "C" fn $name() {
-                core::arch::naked_asm!(
-                    "push 0",
-                    "push {vec}",
-                    "jmp {common}",
-                    vec = const $vec,
-                    common = sym trap_common_entry,
-                );
-            }
+    #[unsafe(naked)]
+    unsafe extern "C" fn isr_no_err_stub<const VEC: usize>() {
+        core::arch::naked_asm!(
+            "push 0",
+            "push {vec}",
+            "jmp {common}",
+            vec = const VEC,
+            common = sym trap_common_entry,
+        );
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn isr_err_stub<const VEC: usize>() {
+        core::arch::naked_asm!(
+            "push {vec}",
+            "jmp {common}",
+            vec = const VEC,
+            common = sym trap_common_entry,
+        );
+    }
+
+    const fn has_error_code(vec: usize) -> bool {
+        matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30)
+    }
+
+    const fn stub_for<const VEC: usize>() -> unsafe extern "C" fn() {
+        if has_error_code(VEC) {
+            isr_err_stub::<VEC>
+        } else {
+            isr_no_err_stub::<VEC>
+        }
+    }
+
+    macro_rules! stub_row {
+        ($hi:expr) => {
+            [
+                stub_for::<{ ($hi << 4) | 0x0 }>(),
+                stub_for::<{ ($hi << 4) | 0x1 }>(),
+                stub_for::<{ ($hi << 4) | 0x2 }>(),
+                stub_for::<{ ($hi << 4) | 0x3 }>(),
+                stub_for::<{ ($hi << 4) | 0x4 }>(),
+                stub_for::<{ ($hi << 4) | 0x5 }>(),
+                stub_for::<{ ($hi << 4) | 0x6 }>(),
+                stub_for::<{ ($hi << 4) | 0x7 }>(),
+                stub_for::<{ ($hi << 4) | 0x8 }>(),
+                stub_for::<{ ($hi << 4) | 0x9 }>(),
+                stub_for::<{ ($hi << 4) | 0xA }>(),
+                stub_for::<{ ($hi << 4) | 0xB }>(),
+                stub_for::<{ ($hi << 4) | 0xC }>(),
+                stub_for::<{ ($hi << 4) | 0xD }>(),
+                stub_for::<{ ($hi << 4) | 0xE }>(),
+                stub_for::<{ ($hi << 4) | 0xF }>(),
+            ]
         };
     }
 
-    macro_rules! isr_err {
-        ($name:ident, $vec:expr) => {
-            #[unsafe(naked)]
-            unsafe extern "C" fn $name() {
-                core::arch::naked_asm!(
-                    "push {vec}",
-                    "jmp {common}",
-                    vec = const $vec,
-                    common = sym trap_common_entry,
-                );
-            }
-        };
-    }
+    static ALL_STUBS: [[unsafe extern "C" fn(); 16]; 16] = [
+        stub_row!(0x0),
+        stub_row!(0x1),
+        stub_row!(0x2),
+        stub_row!(0x3),
+        stub_row!(0x4),
+        stub_row!(0x5),
+        stub_row!(0x6),
+        stub_row!(0x7),
+        stub_row!(0x8),
+        stub_row!(0x9),
+        stub_row!(0xA),
+        stub_row!(0xB),
+        stub_row!(0xC),
+        stub_row!(0xD),
+        stub_row!(0xE),
+        stub_row!(0xF),
+    ];
 
-    isr_no_err!(isr_0, 0);
-    isr_no_err!(isr_1, 1);
-    isr_no_err!(isr_2, 2);
-    isr_no_err!(isr_3, 3);
-    isr_no_err!(isr_4, 4);
-    isr_no_err!(isr_5, 5);
-    isr_no_err!(isr_6, 6);
-    isr_no_err!(isr_7, 7);
-    isr_err!(isr_8, 8);
-    isr_no_err!(isr_9, 9);
-    isr_err!(isr_10, 10);
-    isr_err!(isr_11, 11);
-    isr_err!(isr_12, 12);
-    isr_err!(isr_13, 13);
-    isr_err!(isr_14, 14);
-    isr_no_err!(isr_15, 15);
-    isr_no_err!(isr_16, 16);
-    isr_err!(isr_17, 17);
-    isr_no_err!(isr_18, 18);
-    isr_no_err!(isr_19, 19);
-    isr_no_err!(isr_20, 20);
-    isr_err!(isr_21, 21);
-    isr_no_err!(isr_22, 22);
-    isr_no_err!(isr_23, 23);
-    isr_no_err!(isr_24, 24);
-    isr_no_err!(isr_25, 25);
-    isr_no_err!(isr_26, 26);
-    isr_no_err!(isr_27, 27);
-    isr_no_err!(isr_28, 28);
-    isr_err!(isr_29, 29);
-    isr_err!(isr_30, 30);
-    isr_no_err!(isr_31, 31);
-
-    // Core hardware/APIC/scheduler IRQ vectors (32..=63) plus spurious vector 255.
-    isr_no_err!(isr_32, 32);
-    isr_no_err!(isr_33, 33);
-    isr_no_err!(isr_34, 34);
-    isr_no_err!(isr_35, 35);
-    isr_no_err!(isr_36, 36);
-    isr_no_err!(isr_37, 37);
-    isr_no_err!(isr_38, 38);
-    isr_no_err!(isr_39, 39);
-    isr_no_err!(isr_40, 40);
-    isr_no_err!(isr_41, 41);
-    isr_no_err!(isr_42, 42);
-    isr_no_err!(isr_43, 43);
-    isr_no_err!(isr_44, 44);
-    isr_no_err!(isr_45, 45);
-    isr_no_err!(isr_46, 46);
-    isr_no_err!(isr_47, 47);
-    isr_no_err!(isr_48, 48);
-    isr_no_err!(isr_49, 49);
-    isr_no_err!(isr_50, 50);
-    isr_no_err!(isr_51, 51);
-    isr_no_err!(isr_52, 52);
-    isr_no_err!(isr_53, 53);
-    isr_no_err!(isr_54, 54);
-    isr_no_err!(isr_55, 55);
-    isr_no_err!(isr_56, 56);
-    isr_no_err!(isr_57, 57);
-    isr_no_err!(isr_58, 58);
-    isr_no_err!(isr_59, 59);
-    isr_no_err!(isr_60, 60);
-    isr_no_err!(isr_61, 61);
-    isr_no_err!(isr_62, 62);
-    isr_no_err!(isr_63, 63);
-    isr_no_err!(isr_240, 240);
-    isr_no_err!(isr_254, 254);
-    isr_no_err!(isr_255, 255);
-
-    /// Initializes the global IDT with exception handlers, IST1 for `#DF`, and IRQ stubs,
+    /// Initializes all 256 IDT gates with exception handlers (IST1 for `#DF`) and IRQ stubs,
     /// then loads `IDTR` on the calling CPU.
     pub fn init_and_load_bsp() {
         {
             let mut idt = GLOBAL_IDT.lock();
-            let exc: [unsafe extern "C" fn(); 32] = [
-                isr_0, isr_1, isr_2, isr_3, isr_4, isr_5, isr_6, isr_7, isr_8, isr_9, isr_10,
-                isr_11, isr_12, isr_13, isr_14, isr_15, isr_16, isr_17, isr_18, isr_19, isr_20,
-                isr_21, isr_22, isr_23, isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30,
-                isr_31,
-            ];
-            for (vec, handler) in exc.into_iter().enumerate() {
-                let ist = if vec == 8 { DOUBLE_FAULT_IST_INDEX } else { 0 };
-                let attr = if vec == 3 { GATE_TRAP } else { GATE_INTERRUPT };
-                idt.set_gate(vec as u8, handler as usize as u64, ist, attr);
-            }
-
-            let irqs: [(u8, unsafe extern "C" fn()); 35] = [
-                (32, isr_32),
-                (33, isr_33),
-                (34, isr_34),
-                (35, isr_35),
-                (36, isr_36),
-                (37, isr_37),
-                (38, isr_38),
-                (39, isr_39),
-                (40, isr_40),
-                (41, isr_41),
-                (42, isr_42),
-                (43, isr_43),
-                (44, isr_44),
-                (45, isr_45),
-                (46, isr_46),
-                (47, isr_47),
-                (48, isr_48),
-                (49, isr_49),
-                (50, isr_50),
-                (51, isr_51),
-                (52, isr_52),
-                (53, isr_53),
-                (54, isr_54),
-                (55, isr_55),
-                (56, isr_56),
-                (57, isr_57),
-                (58, isr_58),
-                (59, isr_59),
-                (60, isr_60),
-                (61, isr_61),
-                (62, isr_62),
-                (63, isr_63),
-                (240, isr_240),
-                (254, isr_254),
-                (255, isr_255),
-            ];
-            for (vec, handler) in irqs {
-                idt.set_gate(vec, handler as usize as u64, 0, GATE_INTERRUPT);
+            for (hi, row) in ALL_STUBS.iter().enumerate() {
+                for (lo, &handler) in row.iter().enumerate() {
+                    let vec = (hi << 4) | lo;
+                    let ist = if vec == 8 { DOUBLE_FAULT_IST_INDEX } else { 0 };
+                    let attr = if vec == 3 { GATE_TRAP } else { GATE_INTERRUPT };
+                    idt.set_gate(vec as u8, handler as usize as u64, ist, attr);
+                }
             }
         }
         load_on_current_cpu();
