@@ -13,12 +13,6 @@ pub const fn encode_icr_init(target_apic_id: u32) -> (u32, u32) {
     (target_apic_id << 24, 0x0000_4500)
 }
 
-/// Encodes `(icr_high, icr_low)` for an INIT level de-assert broadcast.
-#[must_use]
-pub const fn encode_icr_init_deassert() -> (u32, u32) {
-    (0, 0x0008_8500)
-}
-
 /// Encodes `(icr_high, icr_low)` for a Start-Up IPI (SIPI) targeting real-mode page `vector_page`
 /// (`phys_addr >> 12`, e.g. `0x08` for `0x8000`).
 #[must_use]
@@ -85,6 +79,8 @@ mod native {
 
     static LAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
     static IOAPIC_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
+    static IOAPIC_GSI_BASE: AtomicU32 = AtomicU32::new(0);
+    static IOAPIC_MAX_REDIRS: AtomicU32 = AtomicU32::new(0);
     static CALIBRATED_TICKS_10MS: AtomicU32 = AtomicU32::new(1_000_000);
 
     /// Masks all legacy 8259A PIC interrupts after remapping them out of CPU exception vectors.
@@ -119,8 +115,10 @@ mod native {
         if let Some(first_ioapic) = madt.io_apics.first() {
             let ioapic_virt = crate::mm::paging::map_mmio_page(u64::from(first_ioapic.address))
                 .expect("failed to map I/O APIC MMIO");
-            IOAPIC_VIRT_BASE.store(ioapic_virt, Ordering::Release);
+            IOAPIC_GSI_BASE.store(first_ioapic.gsi_base, Ordering::Release);
             ioapic_max_redirs = mask_all_ioapic_entries(ioapic_virt);
+            IOAPIC_MAX_REDIRS.store(ioapic_max_redirs as u32, Ordering::Release);
+            IOAPIC_VIRT_BASE.store(ioapic_virt, Ordering::Release);
         }
 
         let ticks_10ms = calibrate_lapic_timer_10ms();
@@ -189,23 +187,33 @@ mod native {
         write_icr(hi, lo);
     }
 
-    /// Routes a Global System Interrupt (`gsi`) on the primary I/O APIC.
+    /// Routes a Global System Interrupt (`gsi`) on the primary I/O APIC if `gsi` falls
+    /// within `[gsi_base, gsi_base + max_redirs)`.
     pub fn route_ioapic_irq(
         gsi: u32,
         vector: u8,
         dest_apic_id: u8,
         active_low: bool,
         level_triggered: bool,
-    ) {
+    ) -> bool {
         let base = IOAPIC_VIRT_BASE.load(Ordering::Acquire);
         if base == 0 {
-            return;
+            return false;
+        }
+        let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Acquire);
+        let max_redirs = IOAPIC_MAX_REDIRS.load(Ordering::Acquire);
+        let Some(pin) = gsi.checked_sub(gsi_base) else {
+            return false;
+        };
+        if pin >= max_redirs {
+            return false;
         }
         let (low, high) =
             encode_ioapic_redir(vector, dest_apic_id, active_low, level_triggered, false);
-        let reg_low = IOAPIC_REDTBL_BASE + gsi * 2;
+        let reg_low = IOAPIC_REDTBL_BASE + pin * 2;
         ioapic_write(base, reg_low + 1, high);
         ioapic_write(base, reg_low, low);
+        true
     }
 
     /// Busy-waits approximately `ms` milliseconds using PIT Channel 2.
@@ -238,11 +246,14 @@ mod native {
     fn pit_wait_ticks(reload: u16) {
         // SAFETY: Standard PC PIT Channel 2 ports (`0x42`, `0x43`, `0x61`).
         unsafe {
-            let port61 = inb(0x61);
-            outb(0x61, (port61 & 0xFD) | 0x01);
+            // Ensure GATE2 and speaker are disabled before programming mode/reload,
+            // then raise GATE2 so OUT2 starts low and rises on terminal count.
+            let port61 = inb(0x61) & 0xFC;
+            outb(0x61, port61);
             outb(0x43, 0xB0);
             outb(0x42, (reload & 0xFF) as u8);
             outb(0x42, (reload >> 8) as u8);
+            outb(0x61, port61 | 0x01);
 
             for _ in 0..10_000_000u32 {
                 if (inb(0x61) & 0x20) != 0 {

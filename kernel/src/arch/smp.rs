@@ -24,6 +24,7 @@ mod native {
     const AP_DF_STACK_PAGES: usize = 4; // 16 KiB per-AP IST1 double-fault stack
 
     static AP_ONLINE_ACK: AtomicU64 = AtomicU64::new(0);
+    static AP_PERCPU_PTR: AtomicU64 = AtomicU64::new(0);
     static AP_GO_SIGNAL: AtomicBool = AtomicBool::new(false);
 
     core::arch::global_asm!(
@@ -166,8 +167,10 @@ mod native {
             let cpu_idx = next_cpu_idx;
             let percpu = PerCpuData::new_boxed(cpu_idx, lapic.apic_id);
             percpu.kernel_stack_top = stack_top;
+            let percpu_addr = core::ptr::from_ref(percpu) as u64;
 
             AP_ONLINE_ACK.store(0, Ordering::Release);
+            AP_PERCPU_PTR.store(percpu_addr, Ordering::Release);
             // SAFETY: Mailbox addresses reside inside the zeroed `0x8000` trampoline page.
             unsafe {
                 write_mailbox(hhdm_offset, MAILBOX_STACK_ADDR, stack_top);
@@ -180,28 +183,24 @@ mod native {
             for attempt in 0..2 {
                 apic::send_sipi(lapic.apic_id, TRAMPOLINE_PAGE_NUM);
                 apic::pit_delay_us(200);
-                if wait_ap_ack(cpu_idx as u64, 5_000) {
+                let timeout_us = if attempt == 0 { 10_000 } else { 150_000 };
+                if wait_ap_ack(cpu_idx as u64, timeout_us) {
                     break;
                 }
                 if attempt == 1 {
-                    crate::kprintln!("[zeld-kernel] SMP: AP apic_id={} timed out", lapic.apic_id);
+                    crate::kprintln!(
+                        "[zeld-kernel] SMP: AP apic_id={} timed out after 150ms",
+                        lapic.apic_id
+                    );
                 }
             }
 
             if AP_ONLINE_ACK.load(Ordering::Acquire) == cpu_idx as u64 {
-                // SAFETY: `percpu` was boxed with `'static` lifetime and AP has initialized it.
-                unsafe {
-                    percpu::register_cpu(percpu);
-                }
                 next_cpu_idx += 1;
             } else {
-                for page in 0..AP_STACK_PAGES {
-                    let _ = frame::free_frame(stack_phys + (page as u64) * 4096);
-                }
-                // SAFETY: `percpu` was created by `PerCpuData::new_boxed` and never registered.
-                unsafe {
-                    drop(Box::from_raw(percpu));
-                }
+                // Intentionally retain `stack_phys`/`percpu` on timeout so a late-waking AP
+                // cannot trigger a use-after-free on its boot stack or PerCpuData.
+                let _ = percpu_addr;
             }
         }
 
@@ -254,17 +253,23 @@ mod native {
         idt::load_on_current_cpu();
         apic::init_local_apic_on_cpu();
 
+        // Install `IA32_GS_BASE` and register CPU BEFORE signaling `AP_ONLINE_ACK`
+        // so `bring_up_aps` returns with every AP's `PerCpuData` already live.
+        let percpu_addr = AP_PERCPU_PTR.load(Ordering::Acquire);
+        if percpu_addr != 0 {
+            // SAFETY: `percpu_addr` points to a `'static` `PerCpuData` boxed by BSP for this AP.
+            let percpu = unsafe { &*(percpu_addr as *const PerCpuData) };
+            // SAFETY: `percpu` is unique for `idx` and remains `'static`.
+            unsafe {
+                percpu::install_on_current_cpu(percpu);
+                percpu::register_cpu(percpu);
+            }
+        }
+
         AP_ONLINE_ACK.store(idx as u64, Ordering::Release);
 
         while !AP_GO_SIGNAL.load(Ordering::Acquire) {
             core::hint::spin_loop();
-        }
-
-        if let Some(percpu) = percpu::get_cpu(idx) {
-            // SAFETY: `percpu` is `'static` and unique for `idx`.
-            unsafe {
-                percpu::install_on_current_cpu(percpu);
-            }
         }
 
         apic::start_local_timer(apic::APIC_TIMER_VECTOR);

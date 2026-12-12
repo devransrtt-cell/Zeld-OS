@@ -420,14 +420,75 @@ mod tests {
     fn rejects_bad_rsdp_checksum_and_missing_madt() {
         let mut pages = BTreeMap::new();
         pages.insert(0x1000, vec![0u8; 36]);
-        let reader = MockAcpiMem { pages };
+        let bad_sig = MockAcpiMem {
+            pages: pages.clone(),
+        };
         assert_eq!(
-            parse_madt_from_rsdp(&reader, 0x1000).err(),
+            parse_madt_from_rsdp(&bad_sig, 0x1000).err(),
             Some(AcpiError::InvalidRsdpSignature)
         );
         assert_eq!(
-            parse_madt_from_rsdp(&reader, 0).err(),
+            parse_madt_from_rsdp(&bad_sig, 0).err(),
             Some(AcpiError::MissingRsdp)
+        );
+
+        // Valid signature but bad RSDP v1 checksum.
+        let mut bad_rsdp = vec![0u8; 36];
+        bad_rsdp[0..8].copy_from_slice(RSDP_SIGNATURE);
+        bad_rsdp[8] = 0x55;
+        pages.insert(0x2000, bad_rsdp);
+        assert_eq!(
+            parse_madt_from_rsdp(
+                &MockAcpiMem {
+                    pages: pages.clone()
+                },
+                0x2000
+            )
+            .err(),
+            Some(AcpiError::InvalidChecksum)
+        );
+
+        // Valid RSDP + XSDT containing a non-APIC table ("HPET") -> MadtNotFound.
+        let mut hpet = vec![0u8; SDT_HEADER_LEN];
+        hpet[0..4].copy_from_slice(b"HPET");
+        let hpet_len = hpet.len() as u32;
+        hpet[4..8].copy_from_slice(&hpet_len.to_le_bytes());
+        fix_checksum(&mut hpet, 9);
+
+        let mut xsdt = vec![0u8; SDT_HEADER_LEN + 8];
+        xsdt[0..4].copy_from_slice(b"XSDT");
+        let xsdt_len = xsdt.len() as u32;
+        xsdt[4..8].copy_from_slice(&xsdt_len.to_le_bytes());
+        xsdt[36..44].copy_from_slice(&0x3000_0000u64.to_le_bytes());
+        fix_checksum(&mut xsdt, 9);
+
+        let mut rsdp = vec![0u8; 36];
+        rsdp[0..8].copy_from_slice(RSDP_SIGNATURE);
+        rsdp[15] = 2;
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        let v1_sum = rsdp[..20].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        rsdp[8] = 0u8.wrapping_sub(v1_sum);
+        let ext_sum = rsdp.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        rsdp[32] = 0u8.wrapping_sub(ext_sum);
+
+        pages.insert(0x000E_0000, rsdp);
+        pages.insert(0x1000_0000, xsdt);
+        pages.insert(0x3000_0000, hpet);
+        assert_eq!(
+            parse_madt_from_rsdp(&MockAcpiMem { pages }, 0x000E_0000).err(),
+            Some(AcpiError::MadtNotFound)
+        );
+
+        // Corrupted MADT checksum.
+        let mut bad_madt = vec![0u8; MADT_HEADER_LEN];
+        bad_madt[0..4].copy_from_slice(MADT_SIGNATURE);
+        let madt_len = bad_madt.len() as u32;
+        bad_madt[4..8].copy_from_slice(&madt_len.to_le_bytes());
+        bad_madt[9] = 0x77;
+        assert_eq!(
+            parse_madt_table(&bad_madt).err(),
+            Some(AcpiError::InvalidChecksum)
         );
     }
 }
