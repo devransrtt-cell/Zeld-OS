@@ -1,0 +1,29 @@
+[package]
+name = "zeld-ldso"
+version = "0.1.0"
+edition = "2021"
+description = "Zeld OS dynamic linker (ld.so) for Linux ABI"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+lto = true
+opt-level = "z"
+panic = "abort"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[features]
+default = []
+
+[dependencies]
+zeld-abi = { path = "../../libs/zeld-abi" }
+
+[target.x86_64-unknown-none]
+rustflags = [
+  "-C", "link-arg=-Tlinker.ld",
+  "-C", "link-arg=--entry=_start",
+  "-C", "link-arg=--no-dynamic-linker",
+]

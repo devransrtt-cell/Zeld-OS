@@ -161,3 +161,10 @@ dependencies = [
  "zeld-alloc",
  "zeld-ipc",
 ]
+
+[[package]]
+name = "zeld-ldso"
+version = "0.1.0"
+dependencies = [
+ "zeld-abi",
+]

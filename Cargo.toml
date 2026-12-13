@@ -7,6 +7,7 @@ members = [
     "libs/zeld-abi",
     "libs/zeld-ipc",
     "libs/zeld-alloc",
+    "userland/ldso",
 ]
 default-members = [
     "xtask",
@@ -30,3 +31,7 @@ all = { level = "warn", priority = -1 }
 [profile.release]
 opt-level = 3
 lto = "thin"
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
