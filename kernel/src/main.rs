@@ -231,9 +231,8 @@ fn run_desktop_loop(
             let ticks = pcpu.ticks.load(Ordering::Relaxed);
             desktop.set_uptime_secs(ticks / 100);
         }
-        if desktop.is_dirty() {
-            desktop.render(canvas);
-            canvas.present_to_framebuffer(fb, hhdm_offset);
+        if let Some(dirty) = desktop.render_dirty(canvas) {
+            canvas.present_rect_to_framebuffer(fb, hhdm_offset, dirty);
         }
         // SAFETY: Interrupts are enabled; HLT sleeps until the next timer/PS2 interrupt.
         unsafe {

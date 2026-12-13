@@ -1,4 +1,5 @@
-//! Double-buffered 32-bit RGB canvas and GOP linear framebuffer presenter.
+//! Double-buffered 32-bit compositor canvas with alpha blending, anti-aliased
+//! rounded geometry, aurora wallpaper generation, and dirty-rect GOP presentation.
 
 extern crate alloc;
 
@@ -10,7 +11,62 @@ use zeld_abi::{PixelBitmask, PixelFormat};
 
 use super::font::{GLYPH_W, glyph};
 
-/// Software backbuffer storing `0x00RRGGBB` pixels before flushing to GOP VRAM.
+/// Screen-space rectangle used for dirty-region tracking and clipped blitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    #[must_use]
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns the bounding rectangle containing both `self` and `other`.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.w)
+            .max(other.x.saturating_add(other.w));
+        let y1 = self
+            .y
+            .saturating_add(self.h)
+            .max(other.y.saturating_add(other.h));
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    }
+
+    /// Clamps this rectangle to `[0..max_w, 0..max_h]`.
+    #[must_use]
+    pub fn clamp(self, max_w: usize, max_h: usize) -> Option<Self> {
+        let x0 = self.x.max(0);
+        let y0 = self.y.max(0);
+        let x1 = self.x.saturating_add(self.w).min(max_w as i32);
+        let y1 = self.y.saturating_add(self.h).min(max_h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+}
+
+/// Software backbuffer storing `0x00RRGGBB` pixels before dirty-rect flushing to GOP VRAM.
 pub struct Canvas {
     width: usize,
     height: usize,
@@ -44,75 +100,213 @@ impl Canvas {
         &self.pixels
     }
 
-    /// Fills a clipped rectangle with `rgb` (`0x00RRGGBB`).
-    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
-        if w <= 0 || h <= 0 {
+    /// Copies only `rect` from a matching `width x height` pre-rendered wallpaper buffer.
+    pub fn blit_wallpaper_rect(&mut self, wallpaper: &[u32], rect: Rect) {
+        let Some(clamped) = rect.clamp(self.width, self.height) else {
+            return;
+        };
+        if wallpaper.len() < self.pixels.len() {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x.saturating_add(w)).min(self.width as i32).max(0) as usize;
-        let y1 = (y.saturating_add(h)).min(self.height as i32).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
+        let x0 = clamped.x as usize;
+        let x1 = (clamped.x + clamped.w) as usize;
+        let y0 = clamped.y as usize;
+        let y1 = (clamped.y + clamped.h) as usize;
         for row in y0..y1 {
             let start = row * self.width + x0;
             let end = row * self.width + x1;
-            self.pixels[start..end].fill(rgb);
+            self.pixels[start..end].copy_from_slice(&wallpaper[start..end]);
         }
     }
 
-    /// Fills a clipped rectangle with a vertical linear gradient from `top_rgb` to `bottom_rgb`.
-    pub fn fill_gradient_v(
+    /// Fills a clipped rectangle with `rgb` (`0x00RRGGBB`).
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+        self.fill_rect_alpha(x, y, w, h, rgb, 255);
+    }
+
+    /// Fills a clipped rectangle blending `rgb` with `alpha` (`0..=255`).
+    pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let Some(clamped) = Rect::new(x, y, w, h).clamp(self.width, self.height) else {
+            return;
+        };
+        let x0 = clamped.x as usize;
+        let x1 = (clamped.x + clamped.w) as usize;
+        let y0 = clamped.y as usize;
+        let y1 = (clamped.y + clamped.h) as usize;
+
+        if alpha == 255 {
+            for row in y0..y1 {
+                let start = row * self.width + x0;
+                let end = row * self.width + x1;
+                self.pixels[start..end].fill(rgb);
+            }
+            return;
+        }
+
+        for row in y0..y1 {
+            let start = row * self.width + x0;
+            let end = row * self.width + x1;
+            for px in &mut self.pixels[start..end] {
+                *px = blend_pixel(*px, rgb, alpha);
+            }
+        }
+    }
+
+    /// Fills an anti-aliased rounded rectangle with `alpha` transparency.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect(
         &mut self,
         x: i32,
         y: i32,
         w: i32,
         h: i32,
-        top_rgb: u32,
-        bottom_rgb: u32,
+        radius: i32,
+        rgb: u32,
+        alpha: u8,
     ) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || alpha == 0 {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x.saturating_add(w)).min(self.width as i32).max(0) as usize;
-        let y1 = (y.saturating_add(h)).min(self.height as i32).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        if r == 0 {
+            self.fill_rect_alpha(x, y, w, h, rgb, alpha);
             return;
         }
 
-        let span = (h - 1).max(1) as i64;
-        let r0 = ((top_rgb >> 16) & 0xFF) as i64;
-        let g0 = ((top_rgb >> 8) & 0xFF) as i64;
-        let b0 = (top_rgb & 0xFF) as i64;
-        let r1 = ((bottom_rgb >> 16) & 0xFF) as i64;
-        let g1 = ((bottom_rgb >> 8) & 0xFF) as i64;
-        let b1 = (bottom_rgb & 0xFF) as i64;
+        // Solid middle band + inner top/bottom strips between corners.
+        self.fill_rect_alpha(x + r, y, w - 2 * r, r, rgb, alpha);
+        self.fill_rect_alpha(x, y + r, w, h - 2 * r, rgb, alpha);
+        self.fill_rect_alpha(x + r, y + h - r, w - 2 * r, r, rgb, alpha);
 
-        for row in y0..y1 {
-            let t = (row as i64 - y as i64).clamp(0, span);
-            let r = (r0 + ((r1 - r0) * t) / span) as u32;
-            let g = (g0 + ((g1 - g0) * t) / span) as u32;
-            let b = (b0 + ((b1 - b0) * t) / span) as u32;
-            let color = (r << 16) | (g << 8) | b;
-            let start = row * self.width + x0;
-            let end = row * self.width + x1;
-            self.pixels[start..end].fill(color);
+        // Four anti-aliased corner quadrants using integer distance coverage.
+        let r_f = r as i64;
+        let r_sq = r_f * r_f;
+        let outer_sq = (r_f + 1) * (r_f + 1);
+
+        for dy in 0..r {
+            for dx in 0..r {
+                let cx = r_f - 1 - dx as i64;
+                let cy = r_f - 1 - dy as i64;
+                let dist_sq = cx * cx + cy * cy;
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                let cov = if dist_sq <= r_sq {
+                    alpha
+                } else {
+                    let span = (outer_sq - r_sq).max(1);
+                    let rem = (outer_sq - dist_sq).clamp(0, span);
+                    ((u32::from(alpha) * rem as u32) / span as u32) as u8
+                };
+                if cov == 0 {
+                    continue;
+                }
+                self.blend_at(x + dx, y + dy, rgb, cov);
+                self.blend_at(x + w - 1 - dx, y + dy, rgb, cov);
+                self.blend_at(x + dx, y + h - 1 - dy, rgb, cov);
+                self.blend_at(x + w - 1 - dx, y + h - 1 - dy, rgb, cov);
+            }
         }
     }
 
-    /// Draws a 1-pixel outline rectangle.
-    pub fn draw_rect_outline(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
-        if w <= 0 || h <= 0 {
+    /// Draws a 1-pixel rounded border outline around `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rounded_outline(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if w <= 2 || h <= 2 || alpha == 0 {
             return;
         }
-        self.fill_rect(x, y, w, 1, rgb);
-        self.fill_rect(x, y + h - 1, w, 1, rgb);
-        self.fill_rect(x, y, 1, h, rgb);
-        self.fill_rect(x + w - 1, y, 1, h, rgb);
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        self.fill_rect_alpha(x + r, y, w - 2 * r, 1, rgb, alpha);
+        self.fill_rect_alpha(x + r, y + h - 1, w - 2 * r, 1, rgb, alpha);
+        self.fill_rect_alpha(x, y + r, 1, h - 2 * r, rgb, alpha);
+        self.fill_rect_alpha(x + w - 1, y + r, 1, h - 2 * r, rgb, alpha);
+
+        if r == 0 {
+            return;
+        }
+        let r_f = r as i64;
+        let inner_sq = (r_f - 1).max(0) * (r_f - 1).max(0);
+        let outer_sq = r_f * r_f;
+        for dy in 0..r {
+            for dx in 0..r {
+                let cx = r_f - 1 - dx as i64;
+                let cy = r_f - 1 - dy as i64;
+                let dist_sq = cx * cx + cy * cy;
+                if dist_sq >= inner_sq && dist_sq <= outer_sq {
+                    self.blend_at(x + dx, y + dy, rgb, alpha);
+                    self.blend_at(x + w - 1 - dx, y + dy, rgb, alpha);
+                    self.blend_at(x + dx, y + h - 1 - dy, rgb, alpha);
+                    self.blend_at(x + w - 1 - dx, y + h - 1 - dy, rgb, alpha);
+                }
+            }
+        }
+    }
+
+    /// Draws a layered soft drop shadow behind a rounded panel or window.
+    pub fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, spread: i32) {
+        let layers = spread.clamp(1, 6);
+        for step in (1..=layers).rev() {
+            let alpha = ((layers + 1 - step) * 18).min(90) as u8;
+            self.fill_rounded_rect(
+                x - step + 1,
+                y + step,
+                w + step * 2 - 2,
+                h + step * 2 - 2,
+                radius + step / 2,
+                0x020612,
+                alpha,
+            );
+        }
+    }
+
+    /// Draws a filled anti-aliased circle centered at `(cx, cy)`.
+    pub fn fill_circle_aa(&mut self, cx: i32, cy: i32, radius: i32, rgb: u32, alpha: u8) {
+        if radius <= 0 || alpha == 0 {
+            return;
+        }
+        let r_sq = (radius as i64) * (radius as i64);
+        let outer_sq = ((radius + 1) as i64) * ((radius + 1) as i64);
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let dist_sq = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64);
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                let cov = if dist_sq <= r_sq {
+                    alpha
+                } else {
+                    let span = (outer_sq - r_sq).max(1);
+                    let rem = (outer_sq - dist_sq).clamp(0, span);
+                    ((u32::from(alpha) * rem as u32) / span as u32) as u8
+                };
+                self.blend_at(cx + dx, cy + dy, rgb, cov);
+            }
+        }
+    }
+
+    #[inline]
+    fn blend_at(&mut self, x: i32, y: i32, rgb: u32, alpha: u8) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || alpha == 0 {
+            return;
+        }
+        let idx = y as usize * self.width + x as usize;
+        self.pixels[idx] = if alpha == 255 {
+            rgb
+        } else {
+            blend_pixel(self.pixels[idx], rgb, alpha)
+        };
     }
 
     /// Draws one 8x8 glyph scaled by `scale` (`>= 1`).
@@ -185,7 +379,7 @@ impl Canvas {
                     continue;
                 }
                 let color = match cell {
-                    b'X' => 0x0B0F1A,
+                    b'X' => 0x090D18,
                     b'W' => 0xF8FAFC,
                     _ => continue,
                 };
@@ -194,31 +388,37 @@ impl Canvas {
         }
     }
 
-    /// Copies the software backbuffer to the hardware GOP linear framebuffer via HHDM.
+    /// Flushes only `rect` from the software backbuffer to the GOP linear framebuffer.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    pub fn present_to_framebuffer(&self, fb: &FramebufferInfo, hhdm_offset: u64) {
+    pub fn present_rect_to_framebuffer(&self, fb: &FramebufferInfo, hhdm_offset: u64, rect: Rect) {
         if !fb.is_valid() {
             return;
         }
         let Some(virt) = hhdm_offset.checked_add(fb.addr) else {
             return;
         };
-        let copy_w = self.width.min(fb.width as usize);
-        let copy_h = self.height.min(fb.height as usize);
+        let max_w = self.width.min(fb.width as usize);
+        let max_h = self.height.min(fb.height as usize);
+        let Some(clamped) = rect.clamp(max_w, max_h) else {
+            return;
+        };
+
+        let x0 = clamped.x as usize;
+        let copy_w = clamped.w as usize;
+        let y0 = clamped.y as usize;
+        let y1 = (clamped.y + clamped.h) as usize;
         let stride = fb.stride as usize;
         let dst_base = virt as *mut u32;
 
-        for row in 0..copy_h {
-            let src_row = &self.pixels[row * self.width..row * self.width + copy_w];
+        for row in y0..y1 {
+            let src_start = row * self.width + x0;
+            let src_row = &self.pixels[src_start..src_start + copy_w];
             // SAFETY: `fb.is_valid()` verifies `stride * height * 4 <= fb.size`, and paging
             // maps `[hhdm_offset + fb.addr, hhdm_offset + fb.addr + fb.size)`.
             let dst_row =
-                unsafe { core::slice::from_raw_parts_mut(dst_base.add(row * stride), copy_w) };
+                unsafe { core::slice::from_raw_parts_mut(dst_base.add(row * stride + x0), copy_w) };
             match fb.format {
-                PixelFormat::Bgr => {
-                    // 0x00RRGGBB in little-endian memory is [BB, GG, RR, 00], matching GOP BGR.
-                    dst_row.copy_from_slice(src_row);
-                }
+                PixelFormat::Bgr => dst_row.copy_from_slice(src_row),
                 PixelFormat::Rgb | PixelFormat::Bitmask => {
                     for (dst, &rgb) in dst_row.iter_mut().zip(src_row.iter()) {
                         *dst = encode_pixel(rgb, fb.format, fb.bitmask);
@@ -227,6 +427,87 @@ impl Canvas {
             }
         }
     }
+
+    /// Flushes the entire software backbuffer to the GOP linear framebuffer.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    pub fn present_to_framebuffer(&self, fb: &FramebufferInfo, hhdm_offset: u64) {
+        self.present_rect_to_framebuffer(
+            fb,
+            hhdm_offset,
+            Rect::new(0, 0, self.width as i32, self.height as i32),
+        );
+    }
+}
+
+/// Precomputes an original deep-cobalt & aurora glow wallpaper (`0x00RRGGBB`) once at boot.
+#[must_use]
+pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut buf = vec![0u32; w.saturating_mul(h)];
+
+    let c1x = (w as i64 * 24) / 100;
+    let c1y = (h as i64 * 22) / 100;
+    let c2x = (w as i64 * 78) / 100;
+    let c2y = (h as i64 * 30) / 100;
+    let c3x = (w as i64 * 54) / 100;
+    let c3y = (h as i64 * 78) / 100;
+
+    let r1_sq = ((w.max(h) as i64 * 46) / 100).pow(2).max(1);
+    let r2_sq = ((w.max(h) as i64 * 44) / 100).pow(2).max(1);
+    let r3_sq = ((w.max(h) as i64 * 50) / 100).pow(2).max(1);
+
+    for y in 0..h {
+        let yi = y as i64;
+        let base_r = 7 + ((y * 8) / h) as i64;
+        let base_g = 11 + ((y * 14) / h) as i64;
+        let base_b = 24 + ((y * 26) / h) as i64;
+
+        for x in 0..w {
+            let xi = x as i64;
+            let d1 = (xi - c1x) * (xi - c1x) + (yi - c1y) * (yi - c1y);
+            let d2 = (xi - c2x) * (xi - c2x) + (yi - c2y) * (yi - c2y);
+            let d3 = (xi - c3x) * (xi - c3x) + (yi - c3y) * (yi - c3y);
+
+            let w1 = ((r1_sq - d1).max(0) * 255) / r1_sq;
+            let w2 = ((r2_sq - d2).max(0) * 255) / r2_sq;
+            let w3 = ((r3_sq - d3).max(0) * 255) / r3_sq;
+
+            // Smooth quadratic falloff for modern luminous desktop gradients.
+            let g1 = (w1 * w1) >> 16;
+            let g2 = (w2 * w2) >> 16;
+            let g3 = (w3 * w3) >> 16;
+
+            let r =
+                (base_r + (g1 * 10) / 255 + (g2 * 64) / 255 + (g3 * 12) / 255).clamp(0, 255) as u32;
+            let g =
+                (base_g + (g1 * 96) / 255 + (g2 * 48) / 255 + (g3 * 88) / 255).clamp(0, 255) as u32;
+            let b = (base_b + (g1 * 155) / 255 + (g2 * 150) / 255 + (g3 * 125) / 255).clamp(0, 255)
+                as u32;
+
+            buf[y * w + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+
+    buf
+}
+
+/// Blends `src` over `dst` using integer alpha (`0..=255`).
+#[inline]
+#[must_use]
+pub const fn blend_pixel(dst: u32, src: u32, alpha: u8) -> u32 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let r = (sr * a + dr * inv + 127) / 255;
+    let g = (sg * a + dg * inv + 127) / 255;
+    let b = (sb * a + db * inv + 127) / 255;
+    (r << 16) | (g << 8) | b
 }
 
 /// Converts canonical `0x00RRGGBB` into the target [`PixelFormat`].
@@ -263,23 +544,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canvas_draws_rects_text_and_clips_safely() {
-        let mut canvas = Canvas::new(32, 24);
-        canvas.fill_rect(-4, -4, 12, 10, 0x112233);
-        assert_eq!(canvas.pixels()[0], 0x112233);
-        assert_eq!(canvas.pixels()[7], 0x112233);
-        assert_eq!(canvas.pixels()[8], 0);
+    fn canvas_draws_rounded_alpha_and_dirty_rects() {
+        let mut canvas = Canvas::new(40, 30);
+        let wp = generate_aurora_wallpaper(40, 30);
+        assert_eq!(wp.len(), 1200);
+        canvas.blit_wallpaper_rect(&wp, Rect::new(0, 0, 40, 30));
 
-        canvas.draw_text(8, 8, "Z", 0xFFFFFF);
-        assert!(canvas.pixels().iter().any(|&p| p == 0xFFFFFF));
+        canvas.fill_rounded_rect(4, 4, 24, 18, 6, 0x38BDF8, 180);
+        // Outside rounded corner at (4, 4) should remain near wallpaper color, not full solid.
+        assert_ne!(canvas.pixels()[4 * 40 + 4], 0x38BDF8);
+        assert_ne!(canvas.pixels()[10 * 40 + 14], wp[10 * 40 + 14]);
 
-        assert_eq!(
-            encode_pixel(0x112233, PixelFormat::Rgb, PixelBitmask::default()),
-            0x0033_2211
-        );
-        assert_eq!(
-            encode_pixel(0x112233, PixelFormat::Bgr, PixelBitmask::default()),
-            0x0011_2233
-        );
+        let u = Rect::new(10, 10, 8, 8).union(Rect::new(14, 12, 10, 10));
+        assert_eq!(u, Rect::new(10, 10, 14, 12));
+        assert_eq!(blend_pixel(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
     }
 }

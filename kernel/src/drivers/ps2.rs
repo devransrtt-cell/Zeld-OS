@@ -338,30 +338,33 @@ mod native {
 
     /// Initializes the 8042 PS/2 keyboard and mouse controller and routes IRQ1/IRQ12 via I/O APIC.
     pub fn init(madt: &MadtInfo, bsp_apic_id: u32) {
-        drain_output();
+        {
+            let _guard = PS2_STATE.lock();
+            drain_output();
 
-        // Enable auxiliary (mouse) port.
-        write_cmd(0xA8);
+            // Enable auxiliary (mouse) port.
+            write_cmd(0xA8);
 
-        // Enable IRQ1 (bit 0) and IRQ12 (bit 1), clear clock disable bits (4 & 5).
-        write_cmd(0x20);
-        let mut config = read_data_timeout().unwrap_or(0x47);
-        config |= 0x03;
-        config &= !0x30;
-        write_cmd(0x60);
-        write_data(config);
+            // Enable IRQ1 (bit 0) and IRQ12 (bit 1), clear clock disable bits (4 & 5).
+            write_cmd(0x20);
+            let mut config = read_data_timeout().unwrap_or(0x47);
+            config |= 0x03;
+            config &= !0x30;
+            write_cmd(0x60);
+            write_data(config);
 
-        // Reset mouse to defaults and enable data reporting.
-        send_mouse_cmd(0xF6);
-        let _ = read_data_timeout();
-        send_mouse_cmd(0xF4);
-        let _ = read_data_timeout();
+            // Reset mouse to defaults and enable data reporting.
+            send_mouse_cmd(0xF6);
+            let _ = read_data_timeout();
+            send_mouse_cmd(0xF4);
+            let _ = read_data_timeout();
 
-        // Enable keyboard scanning.
-        write_data(0xF4);
-        let _ = read_data_timeout();
+            // Enable keyboard scanning.
+            write_data(0xF4);
+            let _ = read_data_timeout();
 
-        drain_output();
+            drain_output();
+        }
 
         idt::register_trap_handler(PS2_KBD_VECTOR, on_kbd_irq);
         idt::register_trap_handler(PS2_MOUSE_VECTOR, on_mouse_irq);

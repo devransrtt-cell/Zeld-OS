@@ -854,7 +854,7 @@ fn write_bochs_config(
     let mouse_line = if headless {
         ""
     } else {
-        "mouse: type=ps2, enabled=0\n"
+        "mouse: type=ps2, enabled=1\n"
     };
 
     let cfg = format!(
@@ -863,7 +863,7 @@ fn write_bochs_config(
          romimage: file=\"{ovmf}\", address=0x{rom_addr:08x}\n\
          fw_cfg: enabled=1\n\
          pci: enabled=1, chipset=i440fx, slot1=pcivga\n\
-         vga: extension=vbe, update_freq=10\n\
+         vga: extension=vbe, update_freq=30\n\
          vgaromimage: file=\"{vgabios}\"\n\
          ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14\n\
          ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\
@@ -971,7 +971,7 @@ fn cmd_bochs_run(root: &Path, release: bool) -> Result<(), String> {
 
     println!("[xtask] Launching Bochs GUI ({})", bochs.display());
     println!("[xtask] COM1 serial log: {}", serial_log.display());
-    println!("[xtask] Tip: Middle-click (or Ctrl+F10) inside Bochs to capture/release mouse.");
+    println!("[xtask] Tip: Middle-click or Ctrl+F10 in Bochs toggles mouse capture.");
 
     let cfg_str = cfg_path.to_string_lossy().into_owned();
     let status = Command::new(&bochs)
