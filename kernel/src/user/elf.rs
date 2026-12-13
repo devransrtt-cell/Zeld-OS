@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -18,6 +19,7 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 const EHDR_SIZE: usize = 64;
@@ -72,6 +74,7 @@ impl LoadSegment {
 pub struct ElfImage {
     pub entry: u64,
     pub segments: Vec<LoadSegment>,
+    pub interpreter: Option<String>,
 }
 
 impl ElfImage {
@@ -163,10 +166,25 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     }
 
     let mut segments = Vec::new();
+    let mut interpreter = None;
     for index in 0..phnum {
         let base = (phoff as usize) + usize::from(index) * PHDR_SIZE;
         let header = &bytes[base..base + PHDR_SIZE];
         if u32_at(header, 0)? != PT_LOAD {
+            if u32_at(header, 0)? == PT_INTERP {
+                let offset = u64_at(header, 8)?;
+                let filesz = u64_at(header, 32)?;
+                let start = offset as usize;
+                let end = start.saturating_add(filesz as usize);
+                if end > bytes.len() {
+                    return Err(ElfError::BadHeader);
+                }
+                let raw = &bytes[start..end];
+                let len = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+                interpreter = core::str::from_utf8(&raw[..len])
+                    .ok()
+                    .map(alloc::string::ToString::to_string);
+            }
             continue;
         }
         let offset = u64_at(header, 8)?;
@@ -195,7 +213,11 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         return Err(ElfError::BadSegment);
     }
 
-    let image = ElfImage { entry, segments };
+    let image = ElfImage {
+        entry,
+        segments,
+        interpreter,
+    };
     if !image.entry_in_executable() {
         return Err(ElfError::BadEntry);
     }
@@ -292,6 +314,7 @@ mod tests {
         assert_eq!(image.total_memsz(), 256 + 512);
         assert_eq!(image.executable_bytes(), 256);
         assert_eq!(image.writable_bytes(), 512);
+        assert_eq!(image.interpreter, None);
         assert!(image.entry_in_executable());
     }
 

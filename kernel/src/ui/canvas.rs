@@ -569,96 +569,21 @@ impl Canvas {
     }
 }
 
-/// Precomputes an original deep-cobalt Win11-inspired Zeld Bloom wallpaper (`0x00RRGGBB`) once at boot.
+/// Precomputes a restrained Windows 11-inspired desktop field (`0x00RRGGBB`).
 #[must_use]
 pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
     let w = width.max(1);
     let h = height.max(1);
     let mut buf = vec![0u32; w.saturating_mul(h)];
 
-    // Rich deep slate-navy base gradient (#0E1A33 -> #192E54) for crisp taskbar & glass contrast.
+    // Windows 11-inspired calm desktop field: deep neutral blue, no glow/ornament.
     for y in 0..h {
-        let r = 14 + ((y * 12) / h) as u32;
-        let g = 26 + ((y * 22) / h) as u32;
-        let b = 51 + ((y * 36) / h) as u32;
+        let t = y as u32;
+        let r = 16 + ((t * 8) / h as u32).min(8);
+        let g = 37 + ((t * 10) / h as u32).min(10);
+        let b = 74 + ((t * 14) / h as u32).min(14);
         let row_col = (r << 16) | (g << 8) | b;
-        let start = y * w;
-        buf[start..start + w].fill(row_col);
-    }
-
-    // Layered Zeld Bloom petals centered slightly above taskbar.
-    let cx = (w as i64) / 2;
-    let cy = (h as i64 * 46) / 100;
-    let unit = w.min(h) as i64;
-
-    let lobes: [(i64, i64, i64, i64, u32, u32); 5] = [
-        (
-            cx - unit / 9,
-            cy + unit / 12,
-            (unit * 36) / 100,
-            (unit * 27) / 100,
-            0x1D4ED8,
-            0x3B82F6,
-        ),
-        (
-            cx + unit / 8,
-            cy + unit / 14,
-            (unit * 34) / 100,
-            (unit * 26) / 100,
-            0x2563EB,
-            0x0EA5E9,
-        ),
-        (
-            cx - unit / 14,
-            cy - unit / 9,
-            (unit * 28) / 100,
-            (unit * 28) / 100,
-            0x0284C7,
-            0x38BDF8,
-        ),
-        (
-            cx + unit / 14,
-            cy - unit / 11,
-            (unit * 24) / 100,
-            (unit * 24) / 100,
-            0x0369A1,
-            0x7DD3FC,
-        ),
-        (
-            cx,
-            cy,
-            (unit * 17) / 100,
-            (unit * 17) / 100,
-            0x1E3A8A,
-            0x60A5FA,
-        ),
-    ];
-
-    for (lx, ly, rx, ry, inner_rgb, outer_rgb) in lobes {
-        let rx_sq = (rx * rx).max(1);
-        let ry_sq = (ry * ry).max(1);
-        let x0 = (lx - rx).max(0) as usize;
-        let x1 = (lx + rx).min(w as i64 - 1) as usize;
-        let y0 = (ly - ry).max(0) as usize;
-        let y1 = (ly + ry).min(h as i64 - 1) as usize;
-
-        for y in y0..=y1 {
-            let dy = y as i64 - ly;
-            let dy_n = (dy * dy * 1024) / ry_sq;
-            for x in x0..=x1 {
-                let dx = x as i64 - lx;
-                let dist = (dx * dx * 1024) / rx_sq + dy_n;
-                if dist >= 1024 {
-                    continue;
-                }
-                let t = 1024 - dist;
-                let grad = ((x as i64 - (lx - rx)) * 255 / (2 * rx).max(1)).clamp(0, 255) as u8;
-                let petal_rgb = blend_pixel(inner_rgb, outer_rgb, grad);
-                let alpha = ((t * 200) / 1024).clamp(0, 210) as u8;
-                let idx = y * w + x;
-                buf[idx] = blend_pixel(buf[idx], petal_rgb, alpha);
-            }
-        }
+        buf[y * w..(y + 1) * w].fill(row_col);
     }
 
     buf

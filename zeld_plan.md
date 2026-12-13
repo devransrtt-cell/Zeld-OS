@@ -71,7 +71,7 @@ zeld/
 | 7 | GUI | compositor, pencere yönetimi, kabuk | compositor 60 FPS, pencere sürükleme ve shell smoke gate |
 | 8 | Otonom installer | donanım tespiti → otomatik bölümleme → kurulum → masaüstü, **sıfır soru** | Bochs plan + 512 B write/verify/restore; destructive GPT/FAT32/ZeldFS install pending |
 | 9 | win-abi | PE32/PE32+ parser + section mapper, ntdll/kernel32/user32/gdi32 ABI smoke | `ZELD_STAGE9_PE_OK` + `ZELD_STAGE9_LOADER_OK` + `ZELD_STAGE9_WINABI_OK` |
-| 10 | Gerçek donanım | onaylı donanım listesi, sürücü genişletme | seçili laptop/masaüstünde boot |
+| 10 | Gerçek donanım | PCI hardware matrix, supported-device list, ATA/AHCI/NVMe/USB/network driver expansion | `ZELD_STAGE10_HW_OK` + selected real laptop/desktop boot |
 
 **Otonom installer kuralları (sorusuz):** dil/klavye UEFI ve donanım bilgisinden tahmin edilir; boş disk varsa en büyüğü seçilir, diğer OS varsa **asla silinmez**, boş alan yoksa kurulum durur ve güvenli moda düşer; kullanıcı adı ve parola masaüstünde ilk açılışta ayarlanır.
 

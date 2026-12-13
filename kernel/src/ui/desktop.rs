@@ -15,11 +15,11 @@ use crate::drivers::ps2::{KeyEvent, MouseEvent};
 use super::canvas::{Canvas, Rect, generate_aurora_wallpaper};
 use super::font::{GLYPH_H, GLYPH_W};
 
-const TASKBAR_H: i32 = 44;
+const TASKBAR_H: i32 = 48;
 const TITLEBAR_H: i32 = 34;
 const BTN_R: i32 = 7;
-const START_MENU_W: i32 = 384;
-const START_MENU_H: i32 = 372;
+const START_MENU_W: i32 = 420;
+const START_MENU_H: i32 = 390;
 const START_TILE_Y: i32 = 90;
 const START_TILE_STEP: i32 = 88;
 const START_TILE_W: i32 = 80;
@@ -952,8 +952,8 @@ impl DesktopState {
     fn draw_desktop_icon(&self, canvas: &mut Canvas, x: i32, y: i32, id: WindowId) {
         let hovered = self.hover == HoverTarget::DesktopIcon(id);
         if hovered {
-            canvas.fill_rounded_rect(x, y, 68, 74, 10, 0x38BDF8, 55);
-            canvas.draw_rounded_outline(x, y, 68, 74, 10, 0x7DD3FC, 150);
+            canvas.fill_rounded_rect(x, y, 68, 74, 8, 0xCBD5E1, 32);
+            canvas.draw_rounded_outline(x, y, 68, 74, 8, 0x94A3B8, 110);
         }
 
         self.draw_vector_app_icon(canvas, x + 16, y + 6, 36, id);
@@ -971,18 +971,15 @@ impl DesktopState {
 
     fn draw_taskbar(&self, canvas: &mut Canvas, active_id: Option<WindowId>) {
         let bar_y = self.height - TASKBAR_H;
-        // Distinct dark frosted acrylic taskbar with a soft vertical bloom.
-        canvas.fill_rect_alpha(0, bar_y, self.width, TASKBAR_H, 0x0B1324, 226);
-        canvas.fill_rect_alpha(0, bar_y, self.width, 12, 0x16294A, 70);
-        canvas.fill_rect_alpha(0, bar_y + 12, self.width, 10, 0x10203A, 35);
-        canvas.fill_rect_alpha(0, bar_y, self.width, 1, 0x60A5FA, 155);
-        canvas.fill_rect_alpha(0, bar_y + TASKBAR_H - 1, self.width, 1, 0x020617, 180);
+        // Windows 11-inspired neutral acrylic taskbar: flat, low-contrast, no Bloom glow.
+        canvas.fill_rect_alpha(0, bar_y, self.width, TASKBAR_H, 0x1F2A38, 238);
+        canvas.fill_rect_alpha(0, bar_y, self.width, 1, 0x64748B, 125);
 
         // Centered Start button + app icons.
         let cluster_x = (self.width - 268) / 2;
-        // Floating acrylic dock pill behind the centered app icons.
-        canvas.fill_rounded_rect(cluster_x + 48, bar_y + 3, 220, 38, 12, 0x0F1B30, 150);
-        canvas.draw_rounded_outline(cluster_x + 48, bar_y + 3, 220, 38, 12, 0x2B3C5C, 110);
+        // Windows 11-style centered app strip; no floating dock pill.
+        canvas.fill_rounded_rect(cluster_x + 48, bar_y + 5, 220, 38, 8, 0x263445, 220);
+        canvas.draw_rounded_outline(cluster_x + 48, bar_y + 5, 220, 38, 8, 0x46576A, 100);
         let start_bg = if self.start_menu_open {
             0x1D4ED8
         } else if self.hover == HoverTarget::StartBtn {
@@ -994,13 +991,13 @@ impl DesktopState {
         if self.start_menu_open || self.hover == HoverTarget::StartBtn {
             canvas.draw_rounded_outline(cluster_x + 2, bar_y + 4, 38, 36, 9, 0x38BDF8, 180);
         }
-        // Original 4-petal Zeld crystal emblem.
-        let sx = cluster_x + 11;
-        let sy = bar_y + 12;
-        canvas.fill_rounded_rect(sx, sy, 9, 9, 2, 0x38BDF8, 255);
-        canvas.fill_rounded_rect(sx + 11, sy, 9, 9, 2, 0x60A5FA, 255);
-        canvas.fill_rounded_rect(sx, sy + 11, 9, 9, 2, 0x0EA5E9, 255);
-        canvas.fill_rounded_rect(sx + 11, sy + 11, 9, 9, 2, 0x818CF8, 255);
+        // Four-pane Windows Start emblem, built without an external glyph asset.
+        let sx = cluster_x + 12;
+        let sy = bar_y + 14;
+        canvas.fill_rect(sx, sy, 9, 9, 0xE2E8F0);
+        canvas.fill_rect(sx + 11, sy, 9, 9, 0xE2E8F0);
+        canvas.fill_rect(sx, sy + 11, 9, 9, 0xE2E8F0);
+        canvas.fill_rect(sx + 11, sy + 11, 9, 9, 0xE2E8F0);
 
         for (i, id) in [
             WindowId::Terminal,
@@ -1046,8 +1043,8 @@ impl DesktopState {
         let tw = tray.len() as i32 * GLYPH_W as i32;
         let tx = self.width - tw - 16;
         if tx > cluster_x + 276 {
-            canvas.fill_rounded_rect(tx - 22, bar_y + 9, tw + 30, 26, 13, 0x0F1B30, 170);
-            canvas.draw_rounded_outline(tx - 22, bar_y + 9, tw + 30, 26, 13, 0x2B3C5C, 120);
+            canvas.fill_rounded_rect(tx - 22, bar_y + 8, tw + 30, 32, 8, 0x263445, 220);
+            canvas.draw_rounded_outline(tx - 22, bar_y + 8, tw + 30, 32, 8, 0x46576A, 110);
             canvas.fill_circle_aa(tx - 10, bar_y + TASKBAR_H / 2, 3, 0x22C55E, 255);
             canvas.draw_text(tx, bar_y + 18, &tray, 0xE2E8F0);
         }
@@ -1058,13 +1055,13 @@ impl DesktopState {
         let my = self.height - TASKBAR_H - START_MENU_H - 10;
 
         canvas.draw_soft_shadow(mx, my, START_MENU_W, START_MENU_H, 14, 2);
-        canvas.fill_rounded_rect(mx, my, START_MENU_W, START_MENU_H, 14, 0x0E172E, 238);
-        canvas.draw_rounded_outline(mx, my, START_MENU_W, START_MENU_H, 14, 0x38BDF8, 140);
+        canvas.fill_rounded_rect(mx, my, START_MENU_W, START_MENU_H, 12, 0x202C3A, 248);
+        canvas.draw_rounded_outline(mx, my, START_MENU_W, START_MENU_H, 12, 0x64748B, 150);
 
-        // Win11-style top search pill.
-        canvas.fill_rounded_rect(mx + 18, my + 16, START_MENU_W - 36, 32, 16, 0x16233E, 245);
-        canvas.draw_rounded_outline(mx + 18, my + 16, START_MENU_W - 36, 32, 16, 0x334155, 190);
-        canvas.fill_circle_aa(mx + 34, my + 32, 5, 0x38BDF8, 255);
+        // Windows 11-style search and pinned app grid.
+        canvas.fill_rounded_rect(mx + 18, my + 16, START_MENU_W - 36, 32, 8, 0x2D3A49, 255);
+        canvas.draw_rounded_outline(mx + 18, my + 16, START_MENU_W - 36, 32, 8, 0x526174, 180);
+        canvas.fill_circle_aa(mx + 34, my + 32, 5, 0x94A3B8, 255);
         canvas.draw_text(mx + 48, my + 28, "Zeld OS'da ara...", 0x94A3B8);
 
         canvas.draw_text(mx + 22, my + 64, "Sabitlenenler", 0xF8FAFC);
@@ -1187,15 +1184,15 @@ impl DesktopState {
     fn draw_window(&self, canvas: &mut Canvas, win: Window, active: bool) {
         canvas.draw_soft_shadow(win.x, win.y, win.w, win.h, 12, 3);
         let body_alpha = if active { 238 } else { 222 };
-        canvas.fill_rounded_rect(win.x, win.y, win.w, win.h, 12, 0x0D1526, body_alpha);
+        canvas.fill_rounded_rect(win.x, win.y, win.w, win.h, 10, 0x202C3A, body_alpha);
 
-        let title_bg = if active { 0x172A4A } else { 0x131D31 };
+        let title_bg = if active { 0x263445 } else { 0x222D3B };
         canvas.fill_rounded_rect(win.x, win.y, win.w, TITLEBAR_H, 12, title_bg, 245);
         canvas.fill_rect_alpha(win.x + 14, win.y + 1, win.w - 28, 1, 0x93C5FD, 70);
         canvas.fill_rect_alpha(win.x, win.y + TITLEBAR_H - 8, win.w, 8, title_bg, 245);
         canvas.fill_rect_alpha(win.x + 1, win.y + TITLEBAR_H, win.w - 2, 1, 0x475569, 100);
 
-        let border = if active { 0x38BDF8 } else { 0x334155 };
+        let border = if active { 0x64748B } else { 0x475569 };
         canvas.draw_rounded_outline(
             win.x,
             win.y,
@@ -1222,9 +1219,9 @@ impl DesktopState {
         } else {
             0xDC2626
         };
-        canvas.fill_circle_aa(min_cx, cy, BTN_R, min_col, 245);
-        canvas.fill_rect(min_cx - 4, cy, 8, 2, 0xF8FAFC);
-        canvas.fill_circle_aa(close_cx, cy, BTN_R, close_col, 245);
+        canvas.fill_rect(min_cx - 10, cy - 10, 20, 20, min_col);
+        canvas.fill_rect(min_cx - 4, cy, 8, 1, 0xF8FAFC);
+        canvas.fill_rect(close_cx - 10, cy - 10, 20, 20, close_col);
         canvas.draw_text(close_cx - 3, cy - 4, "x", 0xFFFFFF);
 
         let bx = win.x + 14;

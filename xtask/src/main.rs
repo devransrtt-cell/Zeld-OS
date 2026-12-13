@@ -1086,6 +1086,7 @@ fn validate_boot_stage_markers(captured: &str) -> Result<(), String> {
         "ZELD_STAGE9_PE_OK",
         "ZELD_STAGE9_LOADER_OK",
         "ZELD_STAGE9_WINABI_OK",
+        "ZELD_STAGE10_HW_OK",
         "ZELD_STAGE8_INSTALLER_OK",
         "ZELD_STAGE8_WRITE_OK",
         "ZELD_PS2_OK",

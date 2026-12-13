@@ -221,7 +221,10 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         zeld_kernel::user::stage3_report()
     };
 
-    // Stage 4 gate: PCI discovery + ATA PIO disk read/write/restore proof.
+    // Stage 10 gate: hardware compatibility matrix (diagnostic-only).
+    let hardware = zeld_kernel::drivers::hardware::scan_hardware_matrix();
+    kprintln!("[zeld-kernel] {}", hardware.serial_marker());
+
     let pci = zeld_kernel::drivers::pci::scan_summary();
     kprintln!(
         "[zeld-kernel] ZELD_STAGE4_PCI_OK devices={} storage={} net={} display={} virtio={}",
