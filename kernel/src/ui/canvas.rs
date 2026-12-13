@@ -79,6 +79,7 @@ impl Rect {
 pub struct Canvas {
     width: usize,
     height: usize,
+    clip: Rect,
     pixels: Vec<u32>,
 }
 
@@ -90,8 +91,18 @@ impl Canvas {
         Self {
             width,
             height,
+            clip: Rect::new(0, 0, width as i32, height as i32),
             pixels: vec![0; len],
         }
+    }
+
+    /// Restricts all subsequent drawing operations to `rect` (or full canvas if `None`).
+    pub fn set_clip(&mut self, rect: Option<Rect>) {
+        let full = Rect::new(0, 0, self.width as i32, self.height as i32);
+        self.clip = match rect.and_then(|r| r.clamp(self.width, self.height)) {
+            Some(c) => c,
+            None => full,
+        };
     }
 
     #[must_use]
@@ -141,10 +152,13 @@ impl Canvas {
         let Some(clamped) = Rect::new(x, y, w, h).clamp(self.width, self.height) else {
             return;
         };
-        let x0 = clamped.x as usize;
-        let x1 = (clamped.x + clamped.w) as usize;
-        let y0 = clamped.y as usize;
-        let y1 = (clamped.y + clamped.h) as usize;
+        let x0 = clamped.x.max(self.clip.x) as usize;
+        let y0 = clamped.y.max(self.clip.y) as usize;
+        let x1 = (clamped.x + clamped.w).min(self.clip.x + self.clip.w) as usize;
+        let y1 = (clamped.y + clamped.h).min(self.clip.y + self.clip.h) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
 
         if alpha == 255 {
             for row in y0..y1 {
@@ -176,7 +190,7 @@ impl Canvas {
         rgb: u32,
         alpha: u8,
     ) {
-        if w <= 0 || h <= 0 || alpha == 0 {
+        if w <= 0 || h <= 0 || alpha == 0 || !Rect::new(x, y, w, h).intersects(self.clip) {
             return;
         }
         let r = radius.min(w / 2).min(h / 2).max(0);
@@ -280,7 +294,7 @@ impl Canvas {
         }
     }
 
-    /// Draws an anti-aliased line segment between `(x0, y0)` and `(x1, y1)` with radius `r`.
+    /// Draws a smooth anti-aliased line segment between `(x0, y0)` and `(x1, y1)` with radius `r`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_line_aa(
         &mut self,
@@ -292,14 +306,57 @@ impl Canvas {
         rgb: u32,
         alpha: u8,
     ) {
-        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-        for i in 0..=steps {
-            let px = x0 + ((x1 - x0) * i) / steps;
-            let py = y0 + ((y1 - y0) * i) / steps;
-            if r <= 0 {
-                self.blend_at(px, py, rgb, alpha);
-            } else {
-                self.fill_circle_aa(px, py, r, rgb, alpha);
+        if alpha == 0 {
+            return;
+        }
+        let pad = r + 2;
+        let bx0 = x0.min(x1) - pad;
+        let by0 = y0.min(y1) - pad;
+        let bx1 = x0.max(x1) + pad;
+        let by1 = y0.max(y1) + pad;
+        let Some(bounds) =
+            Rect::new(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1).clamp(self.width, self.height)
+        else {
+            return;
+        };
+        if !bounds.intersects(self.clip) {
+            return;
+        }
+
+        let vx = (x1 - x0) as i64;
+        let vy = (y1 - y0) as i64;
+        let len_sq = vx * vx + vy * vy;
+        let inner = (r.max(1) as i64) * 16;
+        let outer = inner + 20;
+
+        let py0 = bounds.y.max(self.clip.y);
+        let py1 = (bounds.y + bounds.h).min(self.clip.y + self.clip.h);
+        let px0 = bounds.x.max(self.clip.x);
+        let px1 = (bounds.x + bounds.w).min(self.clip.x + self.clip.w);
+
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let wx = (px - x0) as i64;
+                let wy = (py - y0) as i64;
+                let (cx, cy) = if len_sq == 0 {
+                    (x0 as i64 * 16, y0 as i64 * 16)
+                } else {
+                    let t = ((wx * vx + wy * vy) * 16).clamp(0, len_sq * 16) / len_sq;
+                    (x0 as i64 * 16 + (vx * t), y0 as i64 * 16 + (vy * t))
+                };
+                let dx = px as i64 * 16 - cx;
+                let dy = py as i64 * 16 - cy;
+                let dist = isqrt64((dx * dx + dy * dy) as u64) as i64;
+                if dist >= outer {
+                    continue;
+                }
+                let cov = if dist <= inner {
+                    alpha
+                } else {
+                    let rem = (outer - dist).clamp(0, 20);
+                    ((u32::from(alpha) * rem as u32) / 20) as u8
+                };
+                self.blend_at(px, py, rgb, cov);
             }
         }
     }
@@ -331,7 +388,12 @@ impl Canvas {
 
     #[inline]
     fn blend_at(&mut self, x: i32, y: i32, rgb: u32, alpha: u8) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || alpha == 0 {
+        if alpha == 0
+            || x < self.clip.x
+            || y < self.clip.y
+            || x >= self.clip.x + self.clip.w
+            || y >= self.clip.y + self.clip.h
+        {
             return;
         }
         let idx = y as usize * self.width + x as usize;
@@ -472,18 +534,18 @@ impl Canvas {
     }
 }
 
-/// Precomputes an original bright Win11-inspired Zeld Bloom wallpaper (`0x00RRGGBB`) once at boot.
+/// Precomputes an original deep-cobalt Win11-inspired Zeld Bloom wallpaper (`0x00RRGGBB`) once at boot.
 #[must_use]
 pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
     let w = width.max(1);
     let h = height.max(1);
     let mut buf = vec![0u32; w.saturating_mul(h)];
 
-    // Airy sky-mist base gradient (#DCE9F9 -> #EFF5FD).
+    // Rich deep slate-navy base gradient (#0E1A33 -> #192E54) for crisp taskbar & glass contrast.
     for y in 0..h {
-        let r = 216 + ((y * 23) / h) as u32;
-        let g = 230 + ((y * 16) / h) as u32;
-        let b = 248 + ((y * 6) / h) as u32;
+        let r = 14 + ((y * 12) / h) as u32;
+        let g = 26 + ((y * 22) / h) as u32;
+        let b = 51 + ((y * 36) / h) as u32;
         let row_col = (r << 16) | (g << 8) | b;
         let start = y * w;
         buf[start..start + w].fill(row_col);
@@ -498,18 +560,18 @@ pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
         (
             cx - unit / 9,
             cy + unit / 12,
-            (unit * 34) / 100,
-            (unit * 26) / 100,
+            (unit * 36) / 100,
+            (unit * 27) / 100,
             0x1D4ED8,
-            0x60A5FA,
+            0x3B82F6,
         ),
         (
             cx + unit / 8,
             cy + unit / 14,
-            (unit * 32) / 100,
-            (unit * 25) / 100,
+            (unit * 34) / 100,
+            (unit * 26) / 100,
             0x2563EB,
-            0x38BDF8,
+            0x0EA5E9,
         ),
         (
             cx - unit / 14,
@@ -517,23 +579,23 @@ pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
             (unit * 28) / 100,
             (unit * 28) / 100,
             0x0284C7,
-            0x7DD3FC,
+            0x38BDF8,
         ),
         (
             cx + unit / 14,
             cy - unit / 11,
             (unit * 24) / 100,
             (unit * 24) / 100,
-            0x0EA5E9,
-            0xBAE6FD,
+            0x0369A1,
+            0x7DD3FC,
         ),
         (
             cx,
             cy,
             (unit * 17) / 100,
             (unit * 17) / 100,
-            0x1E40AF,
-            0x93C5FD,
+            0x1E3A8A,
+            0x60A5FA,
         ),
     ];
 
@@ -557,7 +619,7 @@ pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
                 let t = 1024 - dist;
                 let grad = ((x as i64 - (lx - rx)) * 255 / (2 * rx).max(1)).clamp(0, 255) as u8;
                 let petal_rgb = blend_pixel(inner_rgb, outer_rgb, grad);
-                let alpha = ((t * 215) / 1024).clamp(0, 225) as u8;
+                let alpha = ((t * 200) / 1024).clamp(0, 210) as u8;
                 let idx = y * w + x;
                 buf[idx] = blend_pixel(buf[idx], petal_rgb, alpha);
             }
@@ -565,6 +627,19 @@ pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
     }
 
     buf
+}
+
+fn isqrt64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
 }
 
 /// Blends `src` over `dst` using integer alpha (`0..=255`).
