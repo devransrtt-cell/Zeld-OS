@@ -18,11 +18,14 @@ use zeld_kernel::arch::gdt::CpuGdt;
 use zeld_kernel::arch::idt::{self, TrapFrame};
 use zeld_kernel::arch::percpu::{self, PerCpuData};
 use zeld_kernel::arch::smp;
+use zeld_kernel::drivers::ps2::{self, InputEvent};
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
 use zeld_kernel::sched;
 use zeld_kernel::serial;
 use zeld_kernel::sync::IrqSpinLock;
+use zeld_kernel::ui::canvas::Canvas;
+use zeld_kernel::ui::desktop::{DesktopState, SystemSnapshot};
 use zeld_kernel::{kprintln, kprintln_unlocked};
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
@@ -182,8 +185,61 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         online_cpus
     );
 
+    if let Some(fb) = info.framebuffer().filter(|fb| fb.is_valid()) {
+        ps2::init(&madt, bsp_apic_id);
+        let (heap_tot, heap_fre) = heap::stats();
+        let snapshot = SystemSnapshot {
+            total_ram_mib: (total_frames as u64 * 4) / 1024,
+            free_ram_mib: (free_frames as u64 * 4) / 1024,
+            heap_total_kib: heap_tot / 1024,
+            heap_free_kib: heap_fre / 1024,
+            online_cpus,
+            fb_width: fb.width,
+            fb_height: fb.height,
+            lapic_addr: madt.local_apic_addr,
+            ioapic_redirs,
+        };
+        let mut canvas = Canvas::new(fb.width as usize, fb.height as usize);
+        let mut desktop = DesktopState::new(fb.width as usize, fb.height as usize, snapshot);
+        desktop.render(&mut canvas);
+        canvas.present_to_framebuffer(&fb, info.hhdm_offset);
+        kprintln!("[zeld-kernel] ZELD_DESKTOP_OK {}x{}", fb.width, fb.height);
+        kprintln!("ZELD_KERNEL_OK cpus={}", online_cpus);
+
+        run_desktop_loop(&fb, info.hhdm_offset, &mut canvas, &mut desktop)
+    }
+
     kprintln!("ZELD_KERNEL_OK cpus={}", online_cpus);
     idle_loop()
+}
+
+fn run_desktop_loop(
+    fb: &zeld_abi::FramebufferInfo,
+    hhdm_offset: u64,
+    canvas: &mut Canvas,
+    desktop: &mut DesktopState,
+) -> ! {
+    loop {
+        ps2::poll_hardware();
+        while let Some(ev) = ps2::pop_event() {
+            match ev {
+                InputEvent::Key(k) => desktop.handle_key(k),
+                InputEvent::Mouse(m) => desktop.handle_mouse(m),
+            }
+        }
+        if let Some(pcpu) = percpu::current() {
+            let ticks = pcpu.ticks.load(Ordering::Relaxed);
+            desktop.set_uptime_secs(ticks / 100);
+        }
+        if desktop.is_dirty() {
+            desktop.render(canvas);
+            canvas.present_to_framebuffer(fb, hhdm_offset);
+        }
+        // SAFETY: Interrupts are enabled; HLT sleeps until the next timer/PS2 interrupt.
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
 }
 
 fn kernel_worker_thread(_arg: usize) -> ! {

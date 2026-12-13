@@ -13,8 +13,8 @@ pub const PAGE_2M: u64 = 2 * 1024 * 1024;
 
 /// Higher-half virtual base address reserved for the kernel heap.
 pub const KERNEL_HEAP_BASE: u64 = 0xFFFF_C000_0000_0000;
-/// Initial mapped kernel heap size (8 MiB).
-pub const KERNEL_HEAP_SIZE: u64 = 8 * 1024 * 1024;
+/// Initial mapped kernel heap size (16 MiB).
+pub const KERNEL_HEAP_SIZE: u64 = 16 * 1024 * 1024;
 /// Virtual base address used to map kernel MMIO windows (LAPIC, IOAPIC, etc.).
 pub const KERNEL_MMIO_BASE: u64 = 0xFFFF_D000_0000_0000;
 

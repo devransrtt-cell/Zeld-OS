@@ -851,6 +851,12 @@ fn write_bochs_config(
         "sdl2"
     };
 
+    let mouse_line = if headless {
+        ""
+    } else {
+        "mouse: type=ps2, enabled=0\n"
+    };
+
     let cfg = format!(
         "megs: 512\n\
          cpu: model=corei7_haswell_4770, count={cpus}, ips=50000000, reset_on_triple_fault=1, ignore_bad_msrs=1\n\
@@ -863,6 +869,7 @@ fn write_bochs_config(
          ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\
          boot: disk\n\
          com1: enabled=1, mode=file, dev=\"{serial}\"\n\
+         {mouse_line}\
          display_library: {display_lib}\n\
          log: \"{log}\"\n\
          panic: action=fatal\n\
@@ -964,6 +971,7 @@ fn cmd_bochs_run(root: &Path, release: bool) -> Result<(), String> {
 
     println!("[xtask] Launching Bochs GUI ({})", bochs.display());
     println!("[xtask] COM1 serial log: {}", serial_log.display());
+    println!("[xtask] Tip: Middle-click (or Ctrl+F10) inside Bochs to capture/release mouse.");
 
     let cfg_str = cfg_path.to_string_lossy().into_owned();
     let status = Command::new(&bochs)
@@ -975,6 +983,14 @@ fn cmd_bochs_run(root: &Path, release: bool) -> Result<(), String> {
         .map_err(|err| format!("failed to launch `{}`: {err}", bochs.display()))?;
 
     if !status.success() {
+        let exited_after_boot =
+            fs::read_to_string(&serial_log).is_ok_and(|s| s.contains("ZELD_KERNEL_OK"));
+        if exited_after_boot && status.to_string().contains("0xc0000374") {
+            println!(
+                "[xtask] Bochs GUI closed (ignoring known Windows win32 teardown status 0xc0000374)."
+            );
+            return Ok(());
+        }
         return Err(format!("Bochs exited with status {status}"));
     }
     Ok(())
