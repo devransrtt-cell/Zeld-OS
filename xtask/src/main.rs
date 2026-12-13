@@ -17,6 +17,7 @@ const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const QEMU_SMP_CPUS: usize = 4;
 const QEMU_TIMEOUT: Duration = Duration::from_secs(30);
 const VBOX_TIMEOUT: Duration = Duration::from_secs(45);
+const BOCHS_TIMEOUT: Duration = Duration::from_secs(90);
 const SERIAL_MARKER: &str = "ZELD_KERNEL_OK cpus=4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,8 @@ enum Task {
     QemuTest { release: bool },
     VboxRun { release: bool },
     VboxTest { release: bool },
+    BochsRun { release: bool },
+    BochsTest { release: bool },
     Check,
     Help,
 }
@@ -73,6 +76,8 @@ where
         "qemu-test" => Ok(Task::QemuTest { release }),
         "vbox-run" => Ok(Task::VboxRun { release }),
         "vbox-test" => Ok(Task::VboxTest { release }),
+        "bochs-run" => Ok(Task::BochsRun { release }),
+        "bochs-test" => Ok(Task::BochsTest { release }),
         "check" if !release => Ok(Task::Check),
         "check" => Err("`check` does not take `--release`".to_owned()),
         "help" | "--help" | "-h" => Ok(Task::Help),
@@ -93,6 +98,8 @@ COMMANDS:
     qemu-test [--release]   Headless QEMU boot test waiting for {SERIAL_MARKER} (30s timeout)
     vbox-run [--release]    Build GPT+FAT32 VDI and boot Zeld OS in VirtualBox GUI
     vbox-test [--release]   Headless VirtualBox UEFI boot test waiting for {SERIAL_MARKER} (45s timeout)
+    bochs-run [--release]   Build GPT+FAT32 image and boot Zeld OS in Bochs GUI
+    bochs-test [--release]  Headless Bochs UEFI boot test waiting for {SERIAL_MARKER} (90s timeout)
     check                   Run rustfmt, clippy (-D warnings), unit tests, and cargo-deny
     help                    Show this help message"
     );
@@ -106,6 +113,8 @@ fn dispatch(task: Task) -> Result<(), String> {
         Task::QemuTest { release } => cmd_qemu_test(&root, release),
         Task::VboxRun { release } => cmd_vbox_run(&root, release),
         Task::VboxTest { release } => cmd_vbox_test(&root, release),
+        Task::BochsRun { release } => cmd_bochs_run(&root, release),
+        Task::BochsTest { release } => cmd_bochs_test(&root, release),
         Task::Check => cmd_check(&root),
         Task::Help => {
             print_usage();
@@ -683,6 +692,390 @@ fn cmd_vbox_test(root: &Path, release: bool) -> Result<(), String> {
     }
 }
 
+fn find_bochs() -> Result<PathBuf, String> {
+    if let Some(custom) = env::var_os("ZELD_BOCHS") {
+        let p = PathBuf::from(&custom);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "ZELD_BOCHS points to `{}`, which does not exist",
+            p.display()
+        ));
+    }
+
+    let exe_name = if cfg!(windows) { "bochs.exe" } else { "bochs" };
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if cfg!(windows) {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("zeld-bochs")
+                    .join(exe_name),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Bochs-3.1\bochs.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files\Bochs-3.0\bochs.exe"));
+    } else {
+        candidates.push(PathBuf::from("/usr/bin/bochs"));
+        candidates.push(PathBuf::from("/usr/local/bin/bochs"));
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(format!(
+        "Bochs (`{exe_name}`) was not found.\n\
+         - Override path with ZELD_BOCHS=/path/to/{exe_name}\n\
+         - Or extract Bochs 3.x Win64 to %LOCALAPPDATA%\\zeld-bochs"
+    ))
+}
+
+fn prepare_bochs_ovmf(root: &Path, bochs_dir: &Path) -> Result<(PathBuf, u64), String> {
+    if let Some(custom) = env::var_os("ZELD_BOCHS_OVMF") {
+        let p = PathBuf::from(&custom);
+        let meta = fs::metadata(&p)
+            .map_err(|err| format!("ZELD_BOCHS_OVMF `{}` unreadable: {err}", p.display()))?;
+        let addr = rom_load_address(meta.len())?;
+        return Ok((p, addr));
+    }
+
+    for name in ["RELEASEX64_OVMF.fd", "OVMF-pure-efi.fd"] {
+        let candidate = bochs_dir.join(name);
+        if candidate.is_file() {
+            let len = fs::metadata(&candidate)
+                .map_err(|err| format!("failed to stat `{}`: {err}", candidate.display()))?
+                .len();
+            let addr = rom_load_address(len)?;
+            return Ok((candidate, addr));
+        }
+    }
+
+    let qemu_ovmf = find_ovmf(bochs_dir)?;
+    let code_bytes = fs::read(&qemu_ovmf)
+        .map_err(|err| format!("failed to read `{}`: {err}", qemu_ovmf.display()))?;
+    let total_4m = 4 * 1024 * 1024usize;
+    if code_bytes.len() > total_4m {
+        return Err(format!(
+            "OVMF code image `{}` ({} bytes) exceeds 4 MiB Bochs ROM limit",
+            qemu_ovmf.display(),
+            code_bytes.len()
+        ));
+    }
+
+    let vars_len = total_4m - code_bytes.len();
+    let mut combined = vec![0xFFu8; total_4m];
+    if let Some(ovmf_dir) = qemu_ovmf.parent() {
+        for vars_name in ["edk2-i386-vars.fd", "OVMF_VARS.fd"] {
+            let vars_path = ovmf_dir.join(vars_name);
+            if vars_path.is_file()
+                && let Ok(vars_bytes) = fs::read(&vars_path)
+                && vars_bytes.len() == vars_len
+            {
+                combined[..vars_len].copy_from_slice(&vars_bytes);
+                break;
+            }
+        }
+    }
+    combined[vars_len..].copy_from_slice(&code_bytes);
+
+    let out_path = root.join("target").join("ovmf-bochs.fd");
+    fs::write(&out_path, &combined)
+        .map_err(|err| format!("failed to write `{}`: {err}", out_path.display()))?;
+    Ok((out_path, 0xFFC0_0000))
+}
+
+fn rom_load_address(rom_len: u64) -> Result<u64, String> {
+    if rom_len == 0 || rom_len > 4 * 1024 * 1024 || !rom_len.is_power_of_two() {
+        return Err(format!(
+            "unsupported OVMF ROM size ({rom_len} bytes); expected power-of-two <= 4 MiB"
+        ));
+    }
+    Ok(0x1_0000_0000u64 - rom_len)
+}
+
+fn find_bochs_vgabios(bochs_dir: &Path) -> Result<PathBuf, String> {
+    let candidates = [
+        bochs_dir.join("VGABIOS-lgpl-latest.bin"),
+        bochs_dir
+            .join("VGABIOS-lgpl")
+            .join("VGABIOS-lgpl-latest.bin"),
+        bochs_dir.join("VGABIOS-lgpl-latest-cirrus.bin"),
+        bochs_dir.join("vgabios-cirrus.bin-1.13.0"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Bochs VGA BIOS ROM was not found under `{}`",
+        bochs_dir.display()
+    ))
+}
+
+fn to_bochs_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_bochs_config(
+    cfg_path: &Path,
+    ovmf_path: &Path,
+    rom_addr: u64,
+    vgabios_path: &Path,
+    img_path: &Path,
+    serial_log: &Path,
+    bochs_log: &Path,
+    cpus: usize,
+    headless: bool,
+) -> Result<(), String> {
+    let display_lib = if headless {
+        "nogui"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        "sdl2"
+    };
+
+    let cfg = format!(
+        "megs: 512\n\
+         cpu: model=corei7_haswell_4770, count={cpus}, ips=50000000, reset_on_triple_fault=1, ignore_bad_msrs=1\n\
+         romimage: file=\"{ovmf}\", address=0x{rom_addr:08x}\n\
+         fw_cfg: enabled=1\n\
+         pci: enabled=1, chipset=i440fx, slot1=pcivga\n\
+         vga: extension=vbe, update_freq=10\n\
+         vgaromimage: file=\"{vgabios}\"\n\
+         ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14\n\
+         ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\
+         boot: disk\n\
+         com1: enabled=1, mode=file, dev=\"{serial}\"\n\
+         display_library: {display_lib}\n\
+         log: \"{log}\"\n\
+         panic: action=fatal\n\
+         error: action=report\n\
+         info: action=ignore\n\
+         debug: action=ignore\n",
+        ovmf = to_bochs_path(ovmf_path),
+        vgabios = to_bochs_path(vgabios_path),
+        img = to_bochs_path(img_path),
+        serial = to_bochs_path(serial_log),
+        log = to_bochs_path(bochs_log),
+    );
+
+    fs::write(cfg_path, cfg)
+        .map_err(|err| format!("failed to write `{}`: {err}", cfg_path.display()))
+}
+
+fn detect_bochs_cpus(bochs: &Path, bochs_dir: &Path) -> usize {
+    let Ok(output) = Command::new(bochs)
+        .env("BXSHARE", bochs_dir)
+        .args(["--help", "features"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return 1;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.lines().any(|line| line.trim() == "smp") {
+        QEMU_SMP_CPUS
+    } else {
+        1
+    }
+}
+
+fn prepare_bochs_env(
+    root: &Path,
+    release: bool,
+    tag: &str,
+    headless: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, usize), String> {
+    let esp_root = cmd_build(root, release)?;
+    let bochs = find_bochs()?;
+    let bochs_dir = bochs
+        .parent()
+        .ok_or_else(|| format!("invalid Bochs path `{}`", bochs.display()))?
+        .to_path_buf();
+    let (ovmf, rom_addr) = prepare_bochs_ovmf(root, &bochs_dir)?;
+    let vgabios = find_bochs_vgabios(&bochs_dir)?;
+    let cpus = detect_bochs_cpus(&bochs, &bochs_dir);
+    println!(
+        "[xtask] Bochs CPU count: {cpus}{}",
+        if cpus == 1 {
+            " (Bochs binary built without SMP)"
+        } else {
+            ""
+        }
+    );
+
+    let boot_efi = esp_root.join("EFI").join("BOOT").join("BOOTX64.EFI");
+    let kernel_elf = esp_root.join("EFI").join("ZELD").join("KERNEL.ELF");
+    let img_path = root.join("target").join("zeld.img");
+
+    println!(
+        "[xtask] Building GPT + FAT32 ESP image ({})",
+        img_path.display()
+    );
+    image::write_esp_disk_image(&boot_efi, &kernel_elf, &img_path)?;
+
+    let serial_log = root.join("target").join(format!("{tag}-serial.log"));
+    let bochs_log = root.join("target").join(format!("{tag}.log"));
+    let cfg_path = root.join("target").join(format!("{tag}.bxrc"));
+    let lock_path = root.join("target").join("zeld.img.lock");
+    let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&bochs_log);
+    let _ = fs::remove_file(&lock_path);
+
+    write_bochs_config(
+        &cfg_path,
+        &ovmf,
+        rom_addr,
+        &vgabios,
+        &img_path,
+        &serial_log,
+        &bochs_log,
+        cpus,
+        headless,
+    )?;
+
+    Ok((bochs, bochs_dir, cfg_path, serial_log, bochs_log, cpus))
+}
+
+fn cmd_bochs_run(root: &Path, release: bool) -> Result<(), String> {
+    let (bochs, bochs_dir, cfg_path, serial_log, _bochs_log, _cpus) =
+        prepare_bochs_env(root, release, "bochs-run", false)?;
+
+    println!("[xtask] Launching Bochs GUI ({})", bochs.display());
+    println!("[xtask] COM1 serial log: {}", serial_log.display());
+
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let status = Command::new(&bochs)
+        .env("BXSHARE", &bochs_dir)
+        .args(["-q", "-noconsole", "-unlock", "-f", &cfg_str])
+        .stdin(Stdio::null())
+        .current_dir(root)
+        .status()
+        .map_err(|err| format!("failed to launch `{}`: {err}", bochs.display()))?;
+
+    if !status.success() {
+        return Err(format!("Bochs exited with status {status}"));
+    }
+    Ok(())
+}
+
+fn cmd_bochs_test(root: &Path, release: bool) -> Result<(), String> {
+    let (bochs, bochs_dir, cfg_path, serial_log, bochs_log, cpus) =
+        prepare_bochs_env(root, release, "bochs-test", true)?;
+    let expected_marker = format!("ZELD_KERNEL_OK cpus={cpus}");
+
+    println!(
+        "[xtask] Starting headless Bochs UEFI boot test (timeout: {}s, expecting `{expected_marker}`)",
+        BOCHS_TIMEOUT.as_secs()
+    );
+
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let mut child = Command::new(&bochs)
+        .env("BXSHARE", &bochs_dir)
+        .args(["-q", "-noconsole", "-unlock", "-f", &cfg_str])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn `{}`: {err}", bochs.display()))?;
+
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stdout) = child.stdout.take() {
+        thread::spawn(move || pump_stream(stdout, out_tx));
+    }
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || pump_stream(stderr, err_tx));
+    }
+
+    let mut matcher = KernelOkMatcher::new(cpus);
+    let mut read_offset = 0usize;
+    let mut captured = String::new();
+    let deadline = Instant::now() + BOCHS_TIMEOUT;
+
+    loop {
+        if let Ok(bytes) = fs::read(&serial_log)
+            && bytes.len() > read_offset
+        {
+            let chunk = &bytes[read_offset..];
+            read_offset = bytes.len();
+            captured.push_str(&String::from_utf8_lossy(chunk));
+            if matcher.push(chunk) {
+                let _ = child.kill();
+                let _ = child.wait();
+                println!("[xtask] bochs-test PASSED: observed `{expected_marker}` on COM1");
+                println!("--- COM1 serial ---\n{captured}");
+                return Ok(());
+            }
+        }
+
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(bytes) = fs::read(&serial_log)
+                && bytes.len() > read_offset
+            {
+                let chunk = &bytes[read_offset..];
+                captured.push_str(&String::from_utf8_lossy(chunk));
+                if matcher.push(chunk) {
+                    println!("[xtask] bochs-test PASSED: observed `{expected_marker}` on COM1");
+                    println!("--- COM1 serial ---\n{captured}");
+                    return Ok(());
+                }
+            }
+            let stdout_log = drain_bytes(&out_rx);
+            let stderr_log = drain_bytes(&err_rx);
+            let log_tail = read_log_tail(&bochs_log, 30);
+            return Err(format!(
+                "Bochs exited early ({status}) before `{expected_marker}` was received.\n--- serial ---\n{captured}\n--- stdout ---\n{stdout_log}\n--- stderr ---\n{stderr_log}\n--- bochs log tail ---\n{log_tail}"
+            ));
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout_log = drain_bytes(&out_rx);
+            let stderr_log = drain_bytes(&err_rx);
+            let log_tail = read_log_tail(&bochs_log, 30);
+            return Err(format!(
+                "timed out after {}s waiting for `{expected_marker}` on Bochs COM1.\n--- serial ---\n{captured}\n--- stdout ---\n{stdout_log}\n--- stderr ---\n{stderr_log}\n--- bochs log tail ---\n{log_tail}",
+                BOCHS_TIMEOUT.as_secs()
+            ));
+        }
+
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(content) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 fn pump_stream<R: Read>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
     let mut buf = [0u8; 1024];
     loop {
@@ -968,6 +1361,14 @@ mod tests {
         assert_eq!(
             parse_args(["vbox-test".to_owned()]),
             Ok(Task::VboxTest { release: false })
+        );
+        assert_eq!(
+            parse_args(["bochs-run".to_owned()]),
+            Ok(Task::BochsRun { release: false })
+        );
+        assert_eq!(
+            parse_args(["bochs-test".to_owned()]),
+            Ok(Task::BochsTest { release: false })
         );
         assert_eq!(parse_args(["check".to_owned()]), Ok(Task::Check));
         assert!(parse_args(["check".to_owned(), "--release".to_owned()]).is_err());

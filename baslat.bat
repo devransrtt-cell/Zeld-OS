@@ -49,13 +49,39 @@ if defined VBOX_EXE (
     exit /b 0
 )
 
-echo [2/2] VirtualBox bulunamadi; QEMU ile baslatma deneniyor (cargo xtask run)...
+set "BOCHS_EXE="
+where bochs.exe >nul 2>&1
+if not errorlevel 1 (
+    set "BOCHS_EXE=bochs.exe"
+) else if exist "%LOCALAPPDATA%\zeld-bochs\bochs.exe" (
+    set "BOCHS_EXE=%LOCALAPPDATA%\zeld-bochs\bochs.exe"
+) else if exist "C:\Program Files\Bochs-3.1\bochs.exe" (
+    set "BOCHS_EXE=C:\Program Files\Bochs-3.1\bochs.exe"
+) else if exist "C:\Program Files\Bochs-3.0\bochs.exe" (
+    set "BOCHS_EXE=C:\Program Files\Bochs-3.0\bochs.exe"
+)
+
+if defined BOCHS_EXE (
+    echo [2/2] Bochs bulundu; Zeld OS Bochs uzerinde baslatiliyor...
+    cargo xtask bochs-run
+    if errorlevel 1 (
+        echo.
+        echo [HATA] Bochs baslatilamadi. Yukaridaki ciktiyi kontrol edin.
+        echo.
+        pause
+        exit /b 1
+    )
+    exit /b 0
+)
+
+echo [2/2] VirtualBox ve Bochs bulunamadi; QEMU ile baslatma deneniyor (cargo xtask run)...
 cargo xtask run
 if errorlevel 1 (
     echo.
     echo [HATA] Zeld OS baslatilamadi.
+    echo - Bochs 3.x (UAC gerektirmez): %LOCALAPPDATA%\zeld-bochs\bochs.exe
     echo - VirtualBox kurmak icin: winget install Oracle.VirtualBox
-    echo - Windows'ta QEMU TCG 0xc0000409 (CFG) veriyorsa VirtualBox kullanmaniz onerilir.
+    echo - Windows'ta QEMU TCG 0xc0000409 (CFG) veriyorsa Bochs veya VirtualBox kullanmaniz onerilir.
     echo.
     pause
     exit /b 1
