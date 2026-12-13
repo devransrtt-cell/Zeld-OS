@@ -386,3 +386,39 @@ pub fn run_disk_gate_ahci() -> Result<super::ata::DiskGateReport, super::ata::At
         restore_verified,
     })
 }
+
+/// Simple read sector using AHCI (for FAT32 and other consumers).
+/// Finds the first available AHCI SATA port and reads one sector.
+#[allow(clippy::result_unit_err)]
+pub fn read_sector(lba: u32, out: &mut [u8]) -> Result<(), ()> {
+    if out.len() != 512 {
+        return Err(());
+    }
+    let mut buf = [0u8; 512];
+    let port = find_ahci_port().ok_or(())?;
+    port.start();
+    let res = port.read_sector_dma(lba, &mut buf);
+    port.flush_cache().ok();
+    port.stop();
+    if res.is_ok() {
+        out.copy_from_slice(&buf);
+    }
+    res
+}
+
+/// Simple write sector using AHCI (for FAT32 and other consumers).
+/// Finds the first available AHCI SATA port and writes one sector.
+#[allow(clippy::result_unit_err)]
+pub fn write_sector(lba: u32, data: &[u8]) -> Result<(), ()> {
+    if data.len() != 512 {
+        return Err(());
+    }
+    let port = find_ahci_port().ok_or(())?;
+    port.start();
+    let mut buf = [0u8; 512];
+    buf.copy_from_slice(data);
+    let res = port.write_sector_dma(lba, &buf);
+    port.flush_cache().ok();
+    port.stop();
+    res
+}

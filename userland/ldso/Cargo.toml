@@ -27,3 +27,7 @@ rustflags = [
   "-C", "link-arg=--entry=_start",
   "-C", "link-arg=--no-dynamic-linker",
 ]
+
+[[bin]]
+name = "zeld-ldso"
+test = false

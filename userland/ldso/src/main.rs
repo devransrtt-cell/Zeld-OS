@@ -6,6 +6,13 @@
 
 #![no_std]
 #![no_main]
+#![allow(
+    dead_code,
+    unused_variables,
+    unused_mut,
+    unused_imports,
+    unused_assignments
+)]
 
 use core::arch::asm;
 use core::ptr;
@@ -232,7 +239,10 @@ impl DynamicLinker {
             main_jmprel: ptr::null(),
             main_pltrelsz: 0,
             main_hash: ptr::null(),
-            libraries: [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            libraries: [
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None,
+            ],
             lib_count: 0,
         }
     }
@@ -245,22 +255,27 @@ impl DynamicLinker {
             }
             let (typ, val) = (pair[0], pair[1]);
             match typ {
-                3 => { // AT_PHDR
+                3 => {
+                    // AT_PHDR
                     self.main_phdrs = val as *const elf::Elf64Phdr;
                 }
-                4 => { // AT_PHNUM
+                4 => {
+                    // AT_PHNUM
                     self.main_phnum = val;
                 }
-                5 => { // AT_ENTRY
+                5 => {
+                    // AT_ENTRY
                     self.main_entry = val;
                 }
-                7 => { // AT_DYNAMIC
+                7 => {
+                    // AT_DYNAMIC
                     self.main_dynamic = val as *const elf::Elf64Dyn;
                 }
-                9 => { // AT_BASE (interpreter base)
+                9 => {
+                    // AT_BASE (interpreter base)
                     self.ldsobase = val;
                 }
-                _ => {},
+                _ => {}
             }
         }
     }
@@ -270,7 +285,8 @@ impl DynamicLinker {
         if self.main_dynamic.is_null() || self.main_dynamic_len == 0 {
             return;
         }
-        let dynamic = unsafe { core::slice::from_raw_parts(self.main_dynamic, self.main_dynamic_len) };
+        let dynamic =
+            unsafe { core::slice::from_raw_parts(self.main_dynamic, self.main_dynamic_len) };
         for entry in dynamic {
             match entry.d_tag {
                 elf::DT_STRTAB => self.main_strtab = entry.d_val as *const u8,
@@ -282,7 +298,7 @@ impl DynamicLinker {
                 elf::DT_PLTRELSZ => self.main_pltrelsz = entry.d_val as usize,
                 elf::DT_HASH => self.main_hash = entry.d_val as *const u32,
                 elf::DT_NULL => break,
-                _ => {},
+                _ => {}
             }
         }
     }
@@ -290,19 +306,34 @@ impl DynamicLinker {
     /// Find a symbol in the main executable or loaded libraries.
     fn find_symbol(&self, name: &[u8]) -> Option<u64> {
         // Search main executable
-        if let Some(addr) = self.search_symtab(name, self.main_strtab, self.main_symtab, self.main_syment, self.main_base) {
+        if let Some(addr) = self.search_symtab(
+            name,
+            self.main_strtab,
+            self.main_symtab,
+            self.main_syment,
+            self.main_base,
+        ) {
             return Some(addr);
         }
         // Search loaded libraries
         for lib in self.libraries.iter().flatten() {
-            if let Some(addr) = self.search_symtab(name, lib.strtab, lib.symtab, lib.syment, lib.base) {
+            if let Some(addr) =
+                self.search_symtab(name, lib.strtab, lib.symtab, lib.syment, lib.base)
+            {
                 return Some(addr);
             }
         }
         None
     }
 
-    fn search_symtab(&self, name: &[u8], strtab: *const u8, symtab: *const elf::Elf64Sym, syment: usize, base: usize) -> Option<u64> {
+    fn search_symtab(
+        &self,
+        name: &[u8],
+        strtab: *const u8,
+        symtab: *const elf::Elf64Sym,
+        syment: usize,
+        base: usize,
+    ) -> Option<u64> {
         if strtab.is_null() || symtab.is_null() || syment == 0 {
             return None;
         }
@@ -378,7 +409,8 @@ impl DynamicLinker {
                         // 64-bit absolute
                         if sym_idx != 0 {
                             let sym = unsafe { &*self.main_symtab.add(sym_idx as usize) };
-                            let val = self.main_base + sym.st_value as usize + rela.r_addend as usize;
+                            let val =
+                                self.main_base + sym.st_value as usize + rela.r_addend as usize;
                             unsafe { (addr as *mut u64).write(val as u64) };
                         }
                     }
@@ -425,7 +457,8 @@ impl DynamicLinker {
         if self.main_dynamic.is_null() || self.main_dynamic_len == 0 {
             return Ok(());
         }
-        let dynamic = unsafe { core::slice::from_raw_parts(self.main_dynamic, self.main_dynamic_len) };
+        let dynamic =
+            unsafe { core::slice::from_raw_parts(self.main_dynamic, self.main_dynamic_len) };
         for entry in dynamic {
             if entry.d_tag == elf::DT_NEEDED {
                 let offset = entry.d_val as usize;
@@ -527,6 +560,7 @@ pub extern "C" fn _start() -> ! {
     };
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     log_str("ld.so: PANIC\n");

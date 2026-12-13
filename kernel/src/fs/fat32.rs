@@ -11,6 +11,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use crate::drivers::ahci_io;
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 use crate::drivers::ata;
 
 const SECTOR_SIZE: usize = 512;
@@ -73,23 +76,43 @@ pub struct FsGateReport {
     pub write_removed: bool,
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn read_lba(lba: u32, out: &mut [u8]) -> Result<(), FsError> {
+    if out.len() != SECTOR_SIZE || lba == u32::MAX {
+        return Err(FsError::Io);
+    }
+    ahci_io::read_sector(lba, out).map_err(|_| FsError::Io)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 fn read_lba(lba: u32, out: &mut [u8]) -> Result<(), FsError> {
     if out.len() != SECTOR_SIZE || lba == u32::MAX {
         return Err(FsError::Io);
     }
     let mut sector = [0u8; SECTOR_SIZE];
-    ata::read_sector(lba, &mut sector).map_err(|_| FsError::Io)?;
+    crate::drivers::ata::read_sector(lba, &mut sector).map_err(|_| FsError::Io)?;
     out.copy_from_slice(&sector);
     Ok(())
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn write_lba(lba: u32, data: &[u8]) -> Result<(), FsError> {
     if data.len() != SECTOR_SIZE || lba == u32::MAX {
         return Err(FsError::Io);
     }
     let mut sector = [0u8; SECTOR_SIZE];
     sector.copy_from_slice(data);
-    ata::write_sector(lba, &sector).map_err(|_| FsError::Io)
+    ahci_io::write_sector(lba, &sector).map_err(|_| FsError::Io)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn write_lba(lba: u32, data: &[u8]) -> Result<(), FsError> {
+    if data.len() != SECTOR_SIZE || lba == u32::MAX {
+        return Err(FsError::Io);
+    }
+    let mut sector = [0u8; SECTOR_SIZE];
+    sector.copy_from_slice(data);
+    crate::drivers::ata::write_sector(lba, &sector).map_err(|_| FsError::Io)
 }
 
 fn u32_at(bytes: &[u8], off: usize) -> Result<u32, FsError> {

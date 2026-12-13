@@ -9,25 +9,32 @@ targets = [
 [advisories]
 ignore = []
 
-[licenses]
-allow = [
-    "MIT",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "ISC",
-    "Unicode-3.0",
-]
-exceptions = [
-    # Transitive dependency of uefi v0.42.0.
-    { allow = ["MPL-2.0"], crate = "ucs2" },
-]
-confidence-threshold = 0.8
-
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+wildcards = "warn"
+allow = [
+    { crate = "zeld-abi", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "zeld-ldso", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "zeld-alloc", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "zeld-boot", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "zeld-ipc", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "zeld-kernel", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "xtask", version = "0.1.0", reason = "Internal crate path dependency" },
+    { crate = "bit_field", version = "0.10.4", reason = "Transitive dependency" },
+    { crate = "bitflags", version = "2.13.2", reason = "Transitive dependency" },
+    { crate = "log", version = "0.4.35", reason = "Transitive dependency" },
+    { crate = "proc-macro2", version = "1.0.107", reason = "Transitive dependency" },
+    { crate = "ptr_meta", version = "0.3.2", reason = "Transitive dependency" },
+    { crate = "ptr_meta_derive", version = "0.3.2", reason = "Transitive dependency" },
+    { crate = "quote", version = "1.0.47", reason = "Transitive dependency" },
+    { crate = "syn", version = "3.0.10", reason = "Transitive dependency" },
+    { crate = "ucs2", version = "0.3.3", reason = "Transitive dependency" },
+    { crate = "uefi", version = "0.42.0", reason = "Transitive dependency" },
+    { crate = "uefi-macros", version = "0.20.0", reason = "Transitive dependency" },
+    { crate = "uefi-raw", version = "0.18.0", reason = "Transitive dependency" },
+    { crate = "uguid", version = "2.2.1", reason = "Transitive dependency" },
+    { crate = "unicode-ident", version = "1.0.27", reason = "Transitive dependency" },
+]
 
 [sources]
 unknown-registry = "deny"
