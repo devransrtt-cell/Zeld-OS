@@ -859,11 +859,12 @@ fn write_bochs_config(
 
     let cfg = format!(
         "megs: 512\n\
-         cpu: model=corei7_haswell_4770, count={cpus}, ips=50000000, reset_on_triple_fault=1, ignore_bad_msrs=1\n\
+         cpu: model=corei7_haswell_4770, count={cpus}, ips=100000000, reset_on_triple_fault=1, ignore_bad_msrs=1\n\
+         clock: sync=realtime, time0=local\n\
          romimage: file=\"{ovmf}\", address=0x{rom_addr:08x}\n\
          fw_cfg: enabled=1\n\
          pci: enabled=1, chipset=i440fx, slot1=pcivga\n\
-         vga: extension=vbe, update_freq=30\n\
+         vga: extension=vbe, update_freq=30, realtime=1\n\
          vgaromimage: file=\"{vgabios}\"\n\
          ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14\n\
          ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\

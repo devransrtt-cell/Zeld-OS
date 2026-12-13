@@ -16,8 +16,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/2] Zeld OS derleniyor (cargo xtask build)...
-cargo xtask build
+echo [1/2] Zeld OS derleniyor (release - yuksek performans)...
+cargo xtask build --release
 if errorlevel 1 (
     echo.
     echo [HATA] Derleme basarisiz oldu. Yukaridaki hata mesajlarini inceleyin.
@@ -38,7 +38,7 @@ if not errorlevel 1 (
 
 if defined VBOX_EXE (
     echo [2/2] VirtualBox bulundu; Zeld OS VirtualBox uzerinde baslatiliyor...
-    cargo xtask vbox-run
+    cargo xtask vbox-run --release
     if errorlevel 1 (
         echo.
         echo [HATA] VirtualBox baslatilamadi. Yukaridaki ciktiyi kontrol edin.
@@ -63,7 +63,7 @@ if not errorlevel 1 (
 
 if defined BOCHS_EXE (
     echo [2/2] Bochs bulundu; Zeld OS Bochs uzerinde baslatiliyor...
-    cargo xtask bochs-run
+    cargo xtask bochs-run --release
     if errorlevel 1 (
         echo.
         echo [HATA] Bochs baslatilamadi. Yukaridaki ciktiyi kontrol edin.
@@ -75,7 +75,7 @@ if defined BOCHS_EXE (
 )
 
 echo [2/2] VirtualBox ve Bochs bulunamadi; QEMU ile baslatma deneniyor (cargo xtask run)...
-cargo xtask run
+cargo xtask run --release
 if errorlevel 1 (
     echo.
     echo [HATA] Zeld OS baslatilamadi.

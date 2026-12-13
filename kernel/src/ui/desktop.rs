@@ -126,10 +126,10 @@ impl DesktopState {
         let h = height.max(480) as i32;
         let wallpaper = generate_aurora_wallpaper(w as usize, h as usize);
 
-        let term_w = 370.min(w - 130);
-        let term_h = 288.min(h - TASKBAR_H - 64);
-        let info_w = 296.min(w - 150);
-        let info_h = 282.min(h - TASKBAR_H - 72);
+        let term_w = 540.min(w - 150);
+        let term_h = 350.min(h - TASKBAR_H - 72);
+        let info_w = 356.min(w - 170);
+        let info_h = 316.min(h - TASKBAR_H - 80);
 
         let windows = vec![
             Window {
@@ -636,34 +636,39 @@ impl DesktopState {
         }
     }
 
-    /// Renders only the dirty region into `canvas` and returns the flushed screen rect.
+    /// Renders only objects intersecting the dirty region into `canvas`.
     pub fn render_dirty(&mut self, canvas: &mut Canvas) -> Option<Rect> {
         let dirty = self.dirty_rect.take()?;
 
         canvas.blit_wallpaper_rect(&self.wallpaper, dirty);
 
-        // Desktop icons on left.
-        self.draw_desktop_icon(canvas, 14, 18, WindowId::Terminal);
-        self.draw_desktop_icon(canvas, 14, 104, WindowId::SysInfo);
-        self.draw_desktop_icon(canvas, 14, 190, WindowId::About);
+        // Desktop icons on left (only redraw if dirty region overlaps).
+        let icons_rect = Rect::new(8, 12, 82, 276);
+        if dirty.intersects(icons_rect) {
+            self.draw_desktop_icon(canvas, 14, 18, WindowId::Terminal);
+            self.draw_desktop_icon(canvas, 14, 104, WindowId::SysInfo);
+            self.draw_desktop_icon(canvas, 14, 190, WindowId::About);
+        }
 
-        // Floating windows in z-order.
+        // Floating windows in z-order (skip windows outside dirty rect for fast dragging).
         let active_id = self
             .windows
             .iter()
             .rfind(|w| w.open && !w.minimized)
             .map(|w| w.id);
         for win in &self.windows {
-            if win.open && !win.minimized {
+            if win.open && !win.minimized && dirty.intersects(win.bounds()) {
                 self.draw_window(canvas, *win, active_id == Some(win.id));
             }
         }
 
         // Full-width Win11-style frosted light taskbar.
-        self.draw_taskbar(canvas, active_id);
+        if dirty.intersects(self.taskbar_bounds()) {
+            self.draw_taskbar(canvas, active_id);
+        }
 
         // Centered Win11-style frosted light Start Menu.
-        if self.start_menu_open {
+        if self.start_menu_open && dirty.intersects(self.start_menu_bounds()) {
             self.draw_start_menu(canvas);
         }
 

@@ -47,6 +47,15 @@ impl Rect {
         }
     }
 
+    /// Returns `true` if `self` and `other` share at least one pixel.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.x < other.x.saturating_add(other.w)
+            && self.x.saturating_add(self.w) > other.x
+            && self.y < other.y.saturating_add(other.h)
+            && self.y.saturating_add(self.h) > other.y
+    }
+
     /// Clamps this rectangle to `[0..max_w, 0..max_h]`.
     #[must_use]
     pub fn clamp(self, max_w: usize, max_h: usize) -> Option<Self> {
