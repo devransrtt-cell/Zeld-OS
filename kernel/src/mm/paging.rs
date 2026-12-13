@@ -655,6 +655,28 @@ pub fn destroy_user_address_space(user_pml4_phys: u64) {
     aspace.free_user_half_and_pml4(&mut frame_src);
 }
 
+/// Converts a kernel higher-half virtual address (mapped via HHDM) back to its physical address.
+/// Returns `None` if the address is not in the HHDM range.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn virt_to_phys(virt: u64) -> Option<u64> {
+    let hhdm = frame::hhdm_offset();
+    if virt >= hhdm {
+        Some(virt - hhdm)
+    } else {
+        None
+    }
+}
+
+/// Allocates `count` physically contiguous 4 KiB frames suitable for DMA.
+/// Returns the physical address of the first frame, or `None` on failure.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn alloc_dma_pages(count: usize) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    frame::alloc_contiguous(count)
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 const fn align_up_2m(addr: u64) -> u64 {
     let mask = PAGE_2M - 1;

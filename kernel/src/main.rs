@@ -224,6 +224,12 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
     // Stage 10 gate: hardware compatibility matrix (diagnostic-only).
     let hardware = zeld_kernel::drivers::hardware::scan_hardware_matrix();
     kprintln!("[zeld-kernel] {}", hardware.serial_marker());
+    let ahci = zeld_kernel::drivers::ahci::scan_ahci();
+    kprintln!("[zeld-kernel] {}", ahci.serial_marker());
+    let nvme = zeld_kernel::drivers::nvme::scan_nvme();
+    kprintln!("[zeld-kernel] {}", nvme.serial_marker());
+    let xhci = zeld_kernel::drivers::xhci::scan_xhci();
+    kprintln!("[zeld-kernel] {}", xhci.serial_marker());
 
     let pci = zeld_kernel::drivers::pci::scan_summary();
     kprintln!(
@@ -234,7 +240,7 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         pci.display,
         pci.virtio
     );
-    match zeld_kernel::drivers::ata::run_disk_gate() {
+    match zeld_kernel::drivers::ahci_io::run_disk_gate_ahci() {
         Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
         Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE4_DISK_UNAVAILABLE {err:?}"),
     }

@@ -7,7 +7,7 @@ use core::fmt::Write as _;
 use core::panic::PanicInfo;
 use uefi::boot::{AllocateType, MemoryType};
 use uefi::cstr16;
-use uefi::mem::memory_map::MemoryMap;
+use uefi::mem::memory_map::MemoryDescriptor;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, GraphicsOutput, PixelFormat as GopPixelFormat};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
@@ -26,7 +26,6 @@ const KERNEL_ELF_PATH: &uefi::CStr16 = cstr16!("\\EFI\\ZELD\\KERNEL.ELF");
 const PAGE_SIZE: usize = 4096;
 const STACK_PAGES: usize = 16; // 64 KiB kernel boot stack
 const MMAP_PAGES: usize = 8; // 32 KiB (~1365 MemoryRegion entries)
-const KERNEL_MEMORY_TYPE: MemoryType = MemoryType::custom(0x8000_0000);
 const PT_POOL_PAGES: usize = 256; // 1 MiB page-table pool
 const MAX_HHDM_MAP_PHYS: u64 = 64 * GIB;
 
@@ -124,8 +123,49 @@ fn main() -> Status {
         }
     };
 
-    // SAFETY: We are ready to leave UEFI Boot Services; all required pages are allocated.
-    let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
+    let _ = writeln!(serial, "[zeld-boot] before exit_boot_services");
+    let bs = unsafe {
+        uefi::table::system_table_raw()
+            .expect("UEFI system table")
+            .as_ref()
+            .boot_services
+            .as_ref()
+            .expect("UEFI boot services")
+    };
+    let mut map_size = MMAP_PAGES * PAGE_SIZE;
+    let mut map_key = 0usize;
+    let mut desc_size = 0usize;
+    let mut desc_version = 0u32;
+    let status = unsafe {
+        (bs.get_memory_map)(
+            &mut map_size,
+            mmap_buf_ptr.cast::<MemoryDescriptor>(),
+            &mut map_key,
+            &mut desc_size,
+            &mut desc_version,
+        )
+    };
+    if status.is_error() || desc_size == 0 {
+        let _ = writeln!(serial, "[zeld-boot] get_memory_map failed: {status:?}");
+        return if status.is_error() {
+            status
+        } else {
+            Status::INVALID_PARAMETER
+        };
+    }
+    let _ = writeln!(
+        serial,
+        "[zeld-boot] memory map acquired bytes={map_size} desc={desc_size}"
+    );
+
+    // No allocation or firmware call may occur between GetMemoryMap and
+    // ExitBootServices: the map key must match exactly on VirtualBox.
+    let status = unsafe { (bs.exit_boot_services)(boot::image_handle().as_ptr(), map_key) };
+    if status.is_error() {
+        let _ = writeln!(serial, "[zeld-boot] exit_boot_services failed: {status:?}");
+        return status;
+    }
+    let _ = writeln!(serial, "[zeld-boot] after exit_boot_services");
 
     let max_regions = (MMAP_PAGES * PAGE_SIZE) / size_of::<MemoryRegion>();
     let mmap_phys = mmap_buf_ptr as u64;
@@ -137,10 +177,18 @@ fn main() -> Status {
     let mut region_count = 0usize;
     let mut max_phys = 4 * GIB;
 
-    for desc in mmap.entries() {
+    for index in 0..(map_size / desc_size) {
         if region_count >= max_regions {
             break;
         }
+        // SAFETY: `map_size` covers this descriptor in the raw map returned by UEFI.
+        let desc = unsafe {
+            mmap_buf_ptr
+                .cast::<u8>()
+                .add(index * desc_size)
+                .cast::<MemoryDescriptor>()
+                .read()
+        };
         let len = desc.page_count.saturating_mul(PAGE_SIZE as u64);
         if len == 0 {
             continue;
@@ -161,6 +209,16 @@ fn main() -> Status {
         region_count += 1;
     }
 
+    // Kernel pages are allocated as LOADER_DATA (custom UEFI types such as
+    // 0x8000_0000 crash VirtualBox's signed memory-map validation). Split the
+    // affected descriptors so the kernel image still reads as KernelAndModules.
+    region_count = mark_kernel_regions(regions, region_count, kernel.phys_base, kernel.image_size);
+
+    let _ = writeln!(
+        serial,
+        "[zeld-boot] memory map copied regions={}",
+        region_count
+    );
     let hhdm_span = align_up_2m(max_phys)
         .unwrap_or(MAX_HHDM_MAP_PHYS)
         .min(MAX_HHDM_MAP_PHYS);
@@ -192,6 +250,7 @@ fn main() -> Status {
     page_tables
         .map_range_4k(kernel.min_vaddr, kernel.phys_base, kernel.image_size)
         .expect("higher-half kernel map");
+    let _ = writeln!(serial, "[zeld-boot] page tables built");
 
     let mut info = BootInfo::new(framebuffer);
     info.kernel_phys_base = kernel.phys_base;
@@ -294,7 +353,7 @@ fn load_kernel_elf(_serial: &mut SerialPort) -> uefi::Result<LoadedKernel> {
     let kernel_pages = image_size.div_ceil(PAGE_SIZE);
     let kernel_ptr = boot::allocate_pages(
         AllocateType::MaxAddress(0xFFFF_FFFF),
-        KERNEL_MEMORY_TYPE,
+        MemoryType::LOADER_DATA,
         kernel_pages,
     )?;
 
@@ -338,10 +397,67 @@ fn find_rsdp_phys() -> u64 {
     })
 }
 
-fn classify_uefi_memory(ty: MemoryType) -> MemoryRegionKind {
-    if ty == KERNEL_MEMORY_TYPE {
-        return MemoryRegionKind::KernelAndModules;
+/// Marks the physical kernel image range as `KernelAndModules`, splitting any
+/// overlapping descriptor. Expands in place from the end of the array so no
+/// source descriptor is overwritten before it is read.
+fn mark_kernel_regions(
+    regions: &mut [MemoryRegion],
+    count: usize,
+    kernel_start: u64,
+    kernel_len: u64,
+) -> usize {
+    let Some(kernel_end) = kernel_start.checked_add(kernel_len) else {
+        return count;
+    };
+    let mut extras = 0usize;
+    for r in &regions[..count] {
+        let Some(end) = r.end() else { continue };
+        if r.start < kernel_end && end > kernel_start {
+            extras += usize::from(r.start < kernel_start) + usize::from(end > kernel_end);
+        }
     }
+    if extras == 0 {
+        return count;
+    }
+    let new_count = count + extras;
+    if new_count > regions.len() {
+        return count;
+    }
+
+    let mut out = new_count;
+    for i in (0..count).rev() {
+        let r = regions[i];
+        let Some(end) = r.end() else {
+            out -= 1;
+            regions[out] = r;
+            continue;
+        };
+        if r.start >= kernel_end || end <= kernel_start {
+            out -= 1;
+            regions[out] = r;
+            continue;
+        }
+        if end > kernel_end {
+            out -= 1;
+            regions[out] = MemoryRegion::new(kernel_end, end - kernel_end, r.kind);
+        }
+        let piece_start = r.start.max(kernel_start);
+        let piece_end = end.min(kernel_end);
+        out -= 1;
+        regions[out] = MemoryRegion::new(
+            piece_start,
+            piece_end - piece_start,
+            MemoryRegionKind::KernelAndModules,
+        );
+        if r.start < kernel_start {
+            out -= 1;
+            regions[out] = MemoryRegion::new(r.start, kernel_start - r.start, r.kind);
+        }
+    }
+    new_count
+}
+
+fn classify_uefi_memory(ty: MemoryType) -> MemoryRegionKind {
     match ty {
         MemoryType::CONVENTIONAL => MemoryRegionKind::Usable,
         MemoryType::LOADER_CODE

@@ -46,6 +46,24 @@ impl PciDevice {
     }
 }
 
+/// Writes a 32-bit dword to PCI configuration space.
+///
+/// # Safety
+///
+/// Performs port I/O through the legacy configuration mechanism.
+pub unsafe fn config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    let address = 0x8000_0000
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    // SAFETY: Caller accepts legacy PCI configuration port side effects.
+    unsafe {
+        outl(CONFIG_ADDRESS, address);
+        outl(CONFIG_DATA, value);
+    }
+}
+
 /// Reads a 32-bit dword from PCI configuration space.
 ///
 /// # Safety

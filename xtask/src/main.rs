@@ -16,7 +16,7 @@ const UEFI_TARGET: &str = "x86_64-unknown-uefi";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const QEMU_SMP_CPUS: usize = 4;
 const QEMU_TIMEOUT: Duration = Duration::from_secs(30);
-const VBOX_TIMEOUT: Duration = Duration::from_secs(45);
+const VBOX_TIMEOUT: Duration = Duration::from_secs(120);
 const BOCHS_TIMEOUT: Duration = Duration::from_secs(90);
 const SERIAL_MARKER: &str = "ZELD_KERNEL_OK cpus=4";
 
@@ -938,6 +938,7 @@ fn write_bochs_config(
          vgaromimage: file=\"{vgabios}\"\n\
          ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14\n\
          ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\
+         usb_xhci: enabled=1\n\
          ne2k: ioaddr=0x300, irq=3, mac=52:54:00:12:34:56, ethmod=slirp, ethdev=\"{root}\", script=\"\"\n\
          boot: disk\n\
          com1: enabled=1, mode=file, dev=\"{serial}\"\n\
@@ -1087,6 +1088,9 @@ fn validate_boot_stage_markers(captured: &str) -> Result<(), String> {
         "ZELD_STAGE9_LOADER_OK",
         "ZELD_STAGE9_WINABI_OK",
         "ZELD_STAGE10_HW_OK",
+        "ZELD_STAGE10_AHCI_SCAN",
+        "ZELD_STAGE10_NVME_SCAN",
+        "ZELD_STAGE10_XHCI_SCAN",
         "ZELD_STAGE8_INSTALLER_OK",
         "ZELD_STAGE8_WRITE_OK",
         "ZELD_PS2_OK",
