@@ -1059,6 +1059,14 @@ impl DesktopState {
         let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
         let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
         let name = Self::notepad_format_83(&self.notepad_filename);
+        if volume
+            .find_in_directory(volume.root_cluster, &self.notepad_filename)
+            .is_ok()
+        {
+            volume
+                .delete_root_file(&self.notepad_filename)
+                .map_err(|_| "eski dosya silinemedi")?;
+        }
         volume
             .create_root_file(name, self.notepad_text.as_bytes())
             .map_err(|_| "dosya yazilamadi")?;
