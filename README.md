@@ -12,6 +12,7 @@ Stages 0-3 of [`zeld_plan.md`](zeld_plan.md) plus the Stage 4 disk/network slice
 | 1 UEFI boot + GOP framebuffer | done | headless boot test reaches `ZELD_KERNEL_OK` |
 | 2 Kernel core (GDT/IDT, W^X paging, heap, ACPI/APIC, SMP, scheduler) | done | SMP boot on 4 vCPUs via `qemu-test` / `vbox-test` |
 | 3 IPC + Ring 3 | done | 100 Ring 3 processes exchange 100 capability IPC messages (`ZELD_STAGE3_OK`), then the desktop renders (`ZELD_DESKTOP_OK`) |
+| Chromium browser | not ready | only ARP/IPv4/ICMP ping network support exists; TCP/DNS/TLS/HTTP, JS/HTML engine and browser sandbox are not implemented |
 | 4 Drivers v1 | in progress | PCI enumeration (`ZELD_STAGE4_PCI_OK`), ATA PIO disk write/restore proof (`ZELD_STAGE4_DISK_OK`), NE2000 + ARP/ICMP ping to the slirp gateway (`ZELD_STAGE4_PING_OK`); virtio-blk/net/gpu, AHCI, NVMe, xHCI-HID pending |
 | 5 Filesystem | done | FAT32 ESP read path + write/delete proof (`ZELD_STAGE5_FAT32_OK`); mount-table VFS with ZeldFS fsck and 4/4 corrupted-image rejection (`ZELD_STAGE5_VFS_OK`) |
 | 6 Linux ABI | in progress | real ELF64 x86_64 parser and Ring 3 `INIT.ELF` PT_LOAD loader with `SYS_LOG`/`SYS_EXIT`; dynamic loader, libc and busybox/python/gcc pending | `ZELD_STAGE6_ELF_OK` + `ZELD_STAGE6_EXEC_OK` |
@@ -20,7 +21,7 @@ Stages 0-3 of [`zeld_plan.md`](zeld_plan.md) plus the Stage 4 disk/network slice
 | 9 Win ABI | done | clean-room PE32/PE32+ parser, x86_64 section mapper, minimal console/window/GDI ABI surface (`ZELD_STAGE9_*`) | real BOOTX64.EFI parse, 12-page map, Win ABI smoke gate |
 | 10 Gerçek donanım | in progress | PCI hardware compatibility matrix for ATA/AHCI/NVMe, network, USB and display classes (`ZELD_STAGE10_HW_OK`) | diagnostic gate: no unsupported device is claimed as working |
 
-`cargo xtask bochs-test` requires the whole chain: `ZELD_STAGE3_OK`, `ZELD_STAGE4_PCI_OK`, `ZELD_STAGE4_DISK_OK`, `ZELD_STAGE4_PING_OK`, `ZELD_STAGE5_FAT32_OK`, `ZELD_STAGE5_VFS_OK`, `ZELD_STAGE6_ELF_OK`, `ZELD_STAGE6_USER_OK`, `ZELD_STAGE6_EXEC_OK`, `DOSYA_GEZGINI_OK`, `ZELD_STAGE7_COMPOSITOR_OK`, `ZELD_STAGE8_INSTALLER_OK`, `ZELD_STAGE8_WRITE_OK`, `ZELD_STAGE9_PE_OK`, `ZELD_STAGE9_LOADER_OK`, `ZELD_STAGE9_WINABI_OK`, `ZELD_STAGE10_HW_OK`, `ZELD_DESKTOP_OK`, then `ZELD_KERNEL_OK`.
+`cargo xtask bochs-test` requires the whole chain: `ZELD_STAGE3_OK`, `ZELD_STAGE4_PCI_OK`, `ZELD_STAGE4_DISK_OK`, `ZELD_STAGE4_PING_OK`, `ZELD_STAGE5_FAT32_OK`, `ZELD_STAGE5_VFS_OK`, `ZELD_STAGE6_ELF_OK`, `ZELD_STAGE6_USER_OK`, `ZELD_STAGE6_EXEC_OK`, `DOSYA_GEZGINI_OK`, `ZELD_STAGE7_COMPOSITOR_OK`, `ZELD_STAGE8_INSTALLER_OK`, `ZELD_STAGE8_WRITE_OK`, `ZELD_STAGE9_PE_OK`, `ZELD_STAGE9_LOADER_OK`, `ZELD_STAGE9_WINABI_OK`, `ZELD_STAGE10_HW_OK`, `ZELD_APPS_OK`, `ZELD_DESKTOP_OK`, then `ZELD_KERNEL_OK`.
 
 ### Recent work
 
@@ -31,6 +32,10 @@ Stages 0-3 of [`zeld_plan.md`](zeld_plan.md) plus the Stage 4 disk/network slice
 - **NE2000 Ethernet** (`kernel/src/drivers/ne2k.rs`) — DP8390 remote-DMA transmit/receive ring, internal loopback self-test, polled operation.
 - **Network stack** (`kernel/src/net/mod.rs`) — RFC 1071 checksums, Ethernet II, ARP request/reply, IPv4 + ICMP echo request/reply. The boot gate performs a real ping to `10.0.2.2` through Bochs slirp and reports `ZELD_STAGE4_PING_OK target=10.0.2.2 bytes=20 tx=3 rx=3`.
 - **Desktop polish** — gradient/frosted taskbar, floating dock pill, tray pill, window title highlight, desktop watermark, new anti-aliased circle outline helper.
+- **Not Defteri** — active text editor with keyboard editing, left-click text selection, right-click cut/copy/paste context menu, filename state, 4096-character buffer and FAT32 root save/open terminal commands (`save <name>`, `open <name>`).
+- **Not Defteri toolbar** — Not Defteri içinde Aç ve Kaydet buttons, FAT32 `.txt` read/write toolbar actions and titlebar dirty state.
+- **Desktop interactions** — no apps open on first boot; left-click app/dock icons, double-click desktop `.txt`/app, right-click desktop/taskbar context menus, taskbar right-click opens system monitor and Start hiding options.
+- **Başlat araması** — search text + live app filtering for Terminal, Dosyalar, Not Defteri, Monitor and Hakkında.
 - **Dosya Gezgini** (`kernel/src/ui/desktop.rs`) — a fourth pinned desktop app with an amber folder glyph, sidebar sections (Ana Dizin / ESP / Sistem), live ESP tree loaded from the real FAT32 volume at boot (`FAT32::walk_tree`, up to 3 levels: `EFI/`, `EFI/BOOT/BOOTX64.EFI`, `EFI/ZELD/KERNEL.ELF`), row selection, indentation by depth, and a footer entry count. The boot gate reports `DOSYA_GEZGINI_OK esp_root_entries=5`.
 - **GPT + FAT32** (`kernel/src/fs/fat32.rs`) — parses the primary GPT, locates the EFI System Partition, mounts the FAT32 BPB, follows cluster chains, parses 8.3 directory entries, and resolves `\EFI\ZELD\KERNEL.ELF` / `\EFI\BOOT\BOOTX64.EFI` from the real ATA disk. The Stage 5 gate validates the ELF/PE headers, reads and digests the whole kernel image, then proves write support by creating a file, reading it back byte-for-byte, deleting it, and confirming it is gone.
 - **ZeldFS** (`kernel/src/fs/zeld.rs`) — original read/write filesystem: checksummed superblock, 64-inode table, allocation bitmap, contiguous block runs, 32-byte directory entries, and a full `fsck` pass (geometry, checksums, bitmap/free-count agreement, block ownership, cross-links, directory entry/parent consistency, orphan inodes). The gate runs fsck clean and rejects four corruption injections: bad magic, cleared allocation bit, corrupted inode pointer, and a cross-linked data run.

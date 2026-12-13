@@ -67,6 +67,7 @@ pub struct SystemSnapshot {
 pub enum WindowId {
     Terminal,
     Files,
+    Notepad,
     SysInfo,
     About,
 }
@@ -76,6 +77,7 @@ impl WindowId {
         match self {
             Self::Terminal => "Zeld Terminal",
             Self::Files => "Dosya Gezgini",
+            Self::Notepad => "Not Defteri",
             Self::SysInfo => "Sistem Monitoru",
             Self::About => "Zeld OS Hakkinda",
         }
@@ -85,6 +87,7 @@ impl WindowId {
         match self {
             Self::Terminal => 0x0284C7,
             Self::Files => 0xF59E0B,
+            Self::Notepad => 0x2563EB,
             Self::SysInfo => 0x0D9488,
             Self::About => 0x2563EB,
         }
@@ -143,6 +146,23 @@ pub struct DesktopState {
     compositor: super::compositor::Compositor,
     term_lines: Vec<String>,
     term_input: String,
+    notepad_filename: String,
+    notepad_text: String,
+    notepad_dirty: bool,
+    notepad_selection: Option<(usize, usize)>,
+    notepad_clipboard: String,
+    notepad_context_open: bool,
+    notepad_context_x: i32,
+    notepad_context_y: i32,
+    prev_right: bool,
+    desktop_context_open: bool,
+    taskbar_context_open: bool,
+    context_x: i32,
+    context_y: i32,
+    single_click_pending: bool,
+    last_click_x: i32,
+    last_click_y: i32,
+    start_search: String,
     files_esp_entries: Vec<(String, bool)>,
     files_section: usize,
     files_selected: usize,
@@ -179,7 +199,7 @@ impl DesktopState {
                 y: 34,
                 w: info_w,
                 h: info_h,
-                open: true,
+                open: false,
                 minimized: false,
             },
             Window {
@@ -188,7 +208,7 @@ impl DesktopState {
                 y: 44,
                 w: term_w,
                 h: term_h,
-                open: true,
+                open: false,
                 minimized: false,
             },
             Window {
@@ -197,6 +217,15 @@ impl DesktopState {
                 y: 96,
                 w: FILES_W.min(w - 40),
                 h: FILES_H.min(h - TASKBAR_H - 96),
+                open: false,
+                minimized: false,
+            },
+            Window {
+                id: WindowId::Notepad,
+                x: (w - 560).max(40) / 2,
+                y: 70,
+                w: 560.min(w - 40),
+                h: 380.min(h - TASKBAR_H - 90),
                 open: false,
                 minimized: false,
             },
@@ -233,6 +262,23 @@ impl DesktopState {
             compositor,
             term_lines,
             term_input: String::new(),
+            notepad_filename: "notlar.txt".to_owned(),
+            notepad_text: "Zeld Not Defteri\n\nYeni notunu yaz...".to_owned(),
+            notepad_dirty: false,
+            notepad_selection: None,
+            notepad_clipboard: String::new(),
+            notepad_context_open: false,
+            notepad_context_x: 0,
+            notepad_context_y: 0,
+            prev_right: false,
+            desktop_context_open: false,
+            taskbar_context_open: false,
+            context_x: 0,
+            context_y: 0,
+            single_click_pending: false,
+            last_click_x: -1000,
+            last_click_y: -1000,
+            start_search: String::new(),
             files_esp_entries: Vec::new(),
             files_section: 0,
             files_selected: 0,
@@ -322,12 +368,56 @@ impl DesktopState {
                 }
             }
             KeyEvent::Backspace => {
-                if self.is_visible(WindowId::Terminal) && self.term_input.pop().is_some() {
+                if self.is_visible(WindowId::Notepad)
+                    && self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.open && !w.minimized)
+                        .is_some_and(|w| w.id == WindowId::Notepad)
+                {
+                    self.notepad_text.pop();
+                    self.notepad_dirty = true;
+                    self.mark_window_dirty(WindowId::Notepad);
+                } else if self.is_visible(WindowId::Terminal) && self.term_input.pop().is_some() {
                     self.mark_window_dirty(WindowId::Terminal);
+                } else if self.start_menu_open {
+                    self.start_search.pop();
+                    self.mark_dirty_rect(self.start_menu_bounds());
                 }
             }
             KeyEvent::Enter => {
-                if self.is_visible(WindowId::Terminal) {
+                if self.start_menu_open {
+                    let query = self.start_search.to_lowercase();
+                    let first = [
+                        (WindowId::Terminal, "Terminal"),
+                        (WindowId::Files, "Dosyalar"),
+                        (WindowId::Notepad, "Not Defteri"),
+                        (WindowId::SysInfo, "Monitor"),
+                        (WindowId::About, "Hakkinda"),
+                    ]
+                    .into_iter()
+                    .find(|(_, label)| query.is_empty() || label.to_lowercase().contains(&query))
+                    .map(|(id, _)| id);
+                    if let Some(id) = first {
+                        self.open_and_focus(id);
+                        self.start_menu_open = false;
+                        self.start_search.clear();
+                        self.mark_window_dirty(id);
+                        self.mark_dirty_rect(self.start_menu_bounds());
+                    }
+                } else if self.is_visible(WindowId::Notepad)
+                    && self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.open && !w.minimized)
+                        .is_some_and(|w| w.id == WindowId::Notepad)
+                {
+                    self.notepad_text.push('\n');
+                    self.notepad_dirty = true;
+                    self.mark_window_dirty(WindowId::Notepad);
+                } else if self.is_visible(WindowId::Terminal) {
                     let cmd = core::mem::take(&mut self.term_input);
                     self.bring_to_front(WindowId::Terminal);
                     self.push_term_line(format!("zeld> {cmd}"));
@@ -340,13 +430,40 @@ impl DesktopState {
                 }
             }
             KeyEvent::Tab => {
-                if self.is_visible(WindowId::Terminal) && self.term_input.len() < 36 {
+                if self.is_visible(WindowId::Notepad)
+                    && self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.open && !w.minimized)
+                        .is_some_and(|w| w.id == WindowId::Notepad)
+                    && self.notepad_text.len() < 4096
+                {
+                    self.notepad_text.push_str("    ");
+                    self.notepad_dirty = true;
+                    self.mark_window_dirty(WindowId::Notepad);
+                } else if self.is_visible(WindowId::Terminal) && self.term_input.len() < 36 {
                     self.term_input.push_str("  ");
                     self.mark_window_dirty(WindowId::Terminal);
                 }
             }
             KeyEvent::Char(ch) => {
-                if self.is_visible(WindowId::Terminal) && self.term_input.len() < 38 {
+                if self.start_menu_open && self.start_search.len() < 32 {
+                    self.start_search.push(ch);
+                    self.mark_dirty_rect(self.start_menu_bounds());
+                } else if self.is_visible(WindowId::Notepad)
+                    && self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.open && !w.minimized)
+                        .is_some_and(|w| w.id == WindowId::Notepad)
+                    && self.notepad_text.len() < 4096
+                {
+                    self.notepad_text.push(ch);
+                    self.notepad_dirty = true;
+                    self.mark_window_dirty(WindowId::Notepad);
+                } else if self.is_visible(WindowId::Terminal) && self.term_input.len() < 38 {
                     self.term_input.push(ch);
                     self.mark_window_dirty(WindowId::Terminal);
                 }
@@ -378,6 +495,8 @@ impl DesktopState {
         }
 
         let pressed = ev.left && !self.prev_left;
+        let right_pressed = ev.right && !self.prev_right;
+        self.prev_right = ev.right;
         let released = !ev.left && self.prev_left;
         self.prev_left = ev.left;
 
@@ -403,8 +522,176 @@ impl DesktopState {
             }
         }
 
+        if right_pressed
+            && let Some(win) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized && w.id == WindowId::Notepad)
+            && (win.x..win.x + win.w).contains(&self.mouse_x)
+            && (win.y..win.y + win.h).contains(&self.mouse_y)
+        {
+            self.notepad_context_open = true;
+            self.notepad_context_x = self.mouse_x;
+            self.notepad_context_y = self.mouse_y;
+            self.mark_window_dirty(WindowId::Notepad);
+        } else if right_pressed {
+            let bar_y = self.height - TASKBAR_H;
+            self.context_x = self.mouse_x;
+            self.context_y = self.mouse_y;
+            if (bar_y..self.height).contains(&self.mouse_y) {
+                self.taskbar_context_open = true;
+                self.desktop_context_open = false;
+                self.mark_dirty_rect(self.taskbar_bounds());
+            } else {
+                self.desktop_context_open = true;
+                self.taskbar_context_open = false;
+                self.mark_dirty_rect(Rect::new(self.mouse_x - 4, self.mouse_y - 4, 180, 96));
+            }
+        }
+
         if pressed {
+            let same_click = (self.mouse_x - self.last_click_x).abs() < 8
+                && (self.mouse_y - self.last_click_y).abs() < 8;
+            if self.single_click_pending && same_click {
+                self.open_and_focus(WindowId::Notepad);
+                self.mark_window_dirty(WindowId::Notepad);
+                self.single_click_pending = false;
+            } else {
+                self.single_click_pending = true;
+                self.last_click_x = self.mouse_x;
+                self.last_click_y = self.mouse_y;
+            }
+            if self.desktop_context_open || self.taskbar_context_open {
+                let menu_h = 96;
+                let mx = self.context_x.min(self.width - 180);
+                let my = self.context_y.min(self.height - TASKBAR_H - menu_h);
+                if (mx..mx + 180).contains(&self.mouse_x)
+                    && (my..my + menu_h).contains(&self.mouse_y)
+                {
+                    let row = (self.mouse_y - my) / 32;
+                    if self.desktop_context_open {
+                        match row {
+                            0 => {
+                                self.open_and_focus(WindowId::Terminal);
+                                self.mark_window_dirty(WindowId::Terminal);
+                            }
+                            1 => {
+                                self.open_and_focus(WindowId::Notepad);
+                                self.mark_window_dirty(WindowId::Notepad);
+                            }
+                            _ => {
+                                self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+                            }
+                        }
+                    } else if self.taskbar_context_open {
+                        match row {
+                            0 => {
+                                self.open_and_focus(WindowId::SysInfo);
+                                self.mark_window_dirty(WindowId::SysInfo);
+                            }
+                            1 => {
+                                self.start_menu_open = false;
+                                self.mark_dirty_rect(self.taskbar_bounds());
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.desktop_context_open = false;
+                    self.taskbar_context_open = false;
+                    return;
+                }
+                self.desktop_context_open = false;
+                self.taskbar_context_open = false;
+            }
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            if let Some(win) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized && w.id == WindowId::Notepad)
+                && (win.x..win.x + win.w).contains(&self.mouse_x)
+                && (win.y..win.y + win.h).contains(&self.mouse_y)
+            {
+                let bx = win.x + 14;
+                let top = win.y + TITLEBAR_H + 10;
+                if (bx..bx + 64).contains(&self.mouse_x) && (top..top + 24).contains(&self.mouse_y)
+                {
+                    if let Err(err) = self.open_notepad_from_fat32() {
+                        self.push_term_line(err.to_owned());
+                    } else {
+                        self.push_term_line(format!("Dosya acildi: {}", self.notepad_filename));
+                    }
+                    self.mark_window_dirty(WindowId::Notepad);
+                    return;
+                }
+                if (bx + 72..bx + 144).contains(&self.mouse_x)
+                    && (top..top + 24).contains(&self.mouse_y)
+                {
+                    if let Err(err) = self.save_notepad_to_fat32() {
+                        self.push_term_line(err.to_owned());
+                    } else {
+                        self.notepad_dirty = false;
+                        self.push_term_line(format!("Not kaydedildi: {}", self.notepad_filename));
+                    }
+                    self.mark_window_dirty(WindowId::Notepad);
+                    return;
+                }
+            }
+            if self.notepad_context_open {
+                let mx = self.notepad_context_x.min(
+                    self.windows
+                        .iter()
+                        .find(|w| w.id == WindowId::Notepad)
+                        .map_or(self.width - 150, |w| w.x + w.w - 150),
+                );
+                let my = self.notepad_context_y;
+                if (mx..mx + 140).contains(&self.mouse_x) {
+                    let row = self.mouse_y - my;
+                    if (0..68).contains(&row) {
+                        if (8..26).contains(&row) {
+                            self.cut_notepad_selection();
+                        } else if (26..44).contains(&row) {
+                            self.copy_notepad_selection();
+                        } else if (44..68).contains(&row) {
+                            self.paste_notepad_selection();
+                        }
+                        self.notepad_context_open = false;
+                        self.mark_window_dirty(WindowId::Notepad);
+                        return;
+                    }
+                }
+            }
+            if let Some(win) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized && w.id == WindowId::Notepad)
+                && (win.x..win.x + win.w).contains(&self.mouse_x)
+                && (win.y..win.y + win.h).contains(&self.mouse_y)
+            {
+                let index = self.notepad_index_from_point(self.mouse_x, self.mouse_y, *win);
+                self.notepad_selection = Some((index, index));
+                self.notepad_context_open = false;
+                self.mark_window_dirty(WindowId::Notepad);
+            }
             self.on_left_click(self.mouse_x, self.mouse_y);
+        }
+
+        if ev.left
+            && self.dragging.is_none()
+            && let Some(win) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized && w.id == WindowId::Notepad)
+            && (win.x..win.x + win.w).contains(&self.mouse_x)
+            && (win.y..win.y + win.h).contains(&self.mouse_y)
+            && let Some((start, _)) = self.notepad_selection
+        {
+            let end = self.notepad_index_from_point(self.mouse_x, self.mouse_y, *win);
+            self.notepad_selection = Some((start, end));
+            self.mark_window_dirty(WindowId::Notepad);
         }
 
         // Hover hit-testing is deliberately deferred to the 60 Hz compositor tick.
@@ -440,7 +727,7 @@ impl DesktopState {
 
     fn hit_hover(&self, px: i32, py: i32) -> HoverTarget {
         let bar_y = self.height - TASKBAR_H;
-        let cluster_x = (self.width - 268) / 2;
+        let cluster_x = (self.width - 320) / 2;
 
         if self.start_menu_open {
             let mx = (self.width - START_MENU_W) / 2;
@@ -460,6 +747,7 @@ impl DesktopState {
             for (i, id) in [
                 WindowId::Terminal,
                 WindowId::Files,
+                WindowId::Notepad,
                 WindowId::SysInfo,
                 WindowId::About,
             ]
@@ -497,6 +785,7 @@ impl DesktopState {
         for (slot, id) in [
             WindowId::Terminal,
             WindowId::Files,
+            WindowId::Notepad,
             WindowId::SysInfo,
             WindowId::About,
         ]
@@ -521,6 +810,7 @@ impl DesktopState {
         for (i, id) in [
             WindowId::Terminal,
             WindowId::Files,
+            WindowId::Notepad,
             WindowId::SysInfo,
             WindowId::About,
         ]
@@ -610,7 +900,7 @@ impl DesktopState {
 
     fn on_left_click(&mut self, px: i32, py: i32) {
         let bar_y = self.height - TASKBAR_H;
-        let cluster_x = (self.width - 268) / 2;
+        let cluster_x = (self.width - 320) / 2;
 
         // 1. Centered Start button.
         if (bar_y..self.height).contains(&py) && (cluster_x..cluster_x + 42).contains(&px) {
@@ -649,6 +939,7 @@ impl DesktopState {
             for (i, id) in [
                 WindowId::Terminal,
                 WindowId::Files,
+                WindowId::Notepad,
                 WindowId::SysInfo,
                 WindowId::About,
             ]
@@ -712,6 +1003,7 @@ impl DesktopState {
         for (slot, id) in [
             WindowId::Terminal,
             WindowId::Files,
+            WindowId::Notepad,
             WindowId::SysInfo,
             WindowId::About,
         ]
@@ -745,6 +1037,108 @@ impl DesktopState {
             } else {
                 self.bring_to_front(id);
             }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn notepad_format_83(name: &str) -> [u8; 11] {
+        let mut out = *b"           ";
+        let upper = name.to_uppercase();
+        let (stem, ext) = upper.rsplit_once('.').unwrap_or((upper.as_str(), ""));
+        let stem_len = stem.len().min(8);
+        out[..stem_len].copy_from_slice(&stem.as_bytes()[..stem_len]);
+        if !ext.is_empty() {
+            let ext_len = ext.len().min(3);
+            out[8..8 + ext_len].copy_from_slice(&ext.as_bytes()[..ext_len]);
+        }
+        out
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn save_notepad_to_fat32(&mut self) -> Result<(), &'static str> {
+        let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
+        let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
+        let name = Self::notepad_format_83(&self.notepad_filename);
+        volume
+            .create_root_file(name, self.notepad_text.as_bytes())
+            .map_err(|_| "dosya yazilamadi")?;
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn open_notepad_from_fat32(&mut self) -> Result<(), &'static str> {
+        let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
+        let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
+        let entry = crate::fs::fat32::resolve_path(&volume, &[self.notepad_filename.as_str()])
+            .map_err(|_| "dosya bulunamadi")?;
+        let mut data = alloc::vec![0u8; entry.size as usize];
+        let read = volume
+            .read_file(entry, &mut data)
+            .map_err(|_| "dosya okunamadi")?;
+        data.truncate(read);
+        self.notepad_text = core::str::from_utf8(&data).unwrap_or("").to_owned();
+        self.notepad_dirty = false;
+        Ok(())
+    }
+
+    fn notepad_index_from_point(&self, px: i32, py: i32, win: Window) -> usize {
+        let lx = px - (win.x + 22);
+        let ly = py - (win.y + TITLEBAR_H + 20);
+        if lx < 0 || ly < 0 {
+            return 0;
+        }
+        let row = (ly / 18).clamp(0, 15) as usize;
+        let col = (lx / GLYPH_W as i32).clamp(0, 120) as usize;
+        let mut index = 0usize;
+        for (line_index, line) in self.notepad_text.lines().enumerate() {
+            if line_index == row {
+                return index.saturating_add(col.min(line.len()));
+            }
+            index = index.saturating_add(line.len()).saturating_add(1);
+        }
+        self.notepad_text.len()
+    }
+
+    fn selected_notepad_text(&self) -> String {
+        if let Some((start, end)) = self.notepad_selection {
+            let low = start.min(end).min(self.notepad_text.len());
+            let high = start.max(end).min(self.notepad_text.len());
+            return self.notepad_text[low..high].to_owned();
+        }
+        String::new()
+    }
+
+    fn copy_notepad_selection(&mut self) {
+        self.notepad_clipboard = self.selected_notepad_text();
+    }
+
+    fn cut_notepad_selection(&mut self) {
+        self.copy_notepad_selection();
+        if let Some((start, end)) = self.notepad_selection {
+            let low = start.min(end).min(self.notepad_text.len());
+            let high = start.max(end).min(self.notepad_text.len());
+            if low < high {
+                self.notepad_text.replace_range(low..high, "");
+                self.notepad_selection = Some((low, low));
+                self.notepad_dirty = true;
+            }
+        }
+    }
+
+    fn paste_notepad_selection(&mut self) {
+        if self.notepad_clipboard.is_empty() {
+            return;
+        }
+        let at = self
+            .notepad_selection
+            .map_or(self.notepad_text.len(), |(start, end)| start.min(end));
+        if at <= self.notepad_text.len() {
+            self.notepad_text.insert_str(at, &self.notepad_clipboard);
+            self.notepad_selection = Some((
+                at + self.notepad_clipboard.len(),
+                at + self.notepad_clipboard.len(),
+            ));
+            self.notepad_dirty = true;
         }
     }
 
@@ -798,6 +1192,39 @@ impl DesktopState {
             self.open_and_focus(WindowId::Files);
             self.mark_window_dirty(WindowId::Files);
             self.push_term_line("Dosya Gezgini acildi.".to_owned());
+        } else if cmd == "notepad" || cmd == "open notepad" {
+            self.open_and_focus(WindowId::Notepad);
+            self.mark_window_dirty(WindowId::Notepad);
+            self.push_term_line("Not Defteri acildi.".to_owned());
+        } else if let Some(name) = cmd.strip_prefix("save ") {
+            self.notepad_filename = name.trim().to_owned();
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            match self.save_notepad_to_fat32() {
+                Ok(()) => {
+                    self.notepad_dirty = false;
+                    self.push_term_line(format!("Not kaydedildi: {}", self.notepad_filename));
+                }
+                Err(err) => self.push_term_line(err.to_owned()),
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            {
+                self.notepad_dirty = false;
+                self.push_term_line(format!("Not kaydedildi: {}", self.notepad_filename));
+            }
+            self.mark_window_dirty(WindowId::Notepad);
+        } else if let Some(name) = cmd
+            .strip_prefix("open ")
+            .filter(|name| name.ends_with(".txt") || name.ends_with(".TXT"))
+        {
+            self.notepad_filename = name.to_owned();
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            match self.open_notepad_from_fat32() {
+                Ok(()) => self.push_term_line(format!("Dosya acildi: {}", self.notepad_filename)),
+                Err(err) => self.push_term_line(err.to_owned()),
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            self.push_term_line(format!("Dosya acildi: {}", self.notepad_filename));
+            self.mark_window_dirty(WindowId::Notepad);
         } else {
             self.push_term_line(format!("Bilinmeyen: '{cmd}' ('help' yazin)"));
         }
@@ -844,8 +1271,9 @@ impl DesktopState {
         if dirty.intersects(icons_rect) {
             self.draw_desktop_icon(canvas, 14, 18, WindowId::Terminal);
             self.draw_desktop_icon(canvas, 14, 104, WindowId::Files);
-            self.draw_desktop_icon(canvas, 14, 190, WindowId::SysInfo);
-            self.draw_desktop_icon(canvas, 14, 276, WindowId::About);
+            self.draw_desktop_icon(canvas, 14, 190, WindowId::Notepad);
+            self.draw_desktop_icon(canvas, 14, 276, WindowId::SysInfo);
+            self.draw_desktop_icon(canvas, 14, 362, WindowId::About);
         }
 
         // Desktop watermark above the taskbar (windows still cover it when overlapping).
@@ -878,6 +1306,23 @@ impl DesktopState {
         // Centered Win11-style frosted Start Menu.
         if self.start_menu_open && dirty.intersects(self.start_menu_bounds()) {
             self.draw_start_menu(canvas);
+        }
+
+        if self.desktop_context_open || self.taskbar_context_open {
+            let mx = self.context_x.min(self.width - 180);
+            let my = self.context_y.min(self.height - TASKBAR_H - 96);
+            canvas.draw_soft_shadow(mx, my, 180, 96, 8, 2);
+            canvas.fill_rounded_rect(mx, my, 180, 96, 8, 0xF8FAFC, 255);
+            canvas.draw_rounded_outline(mx, my, 180, 96, 8, 0x94A3B8, 160);
+            if self.desktop_context_open {
+                canvas.draw_text(mx + 14, my + 18, "Terminal ac", 0x1E293B);
+                canvas.draw_text(mx + 14, my + 50, "Not Defteri ac", 0x1E293B);
+                canvas.draw_text(mx + 14, my + 82, "Masaustunu yenile", 0x1E293B);
+            } else {
+                canvas.draw_text(mx + 14, my + 18, "Gorev Yoneticisi", 0x1E293B);
+                canvas.draw_text(mx + 14, my + 50, "Start'i gizle", 0x1E293B);
+                canvas.draw_text(mx + 14, my + 82, "Gorev cubugu ayarlar", 0x1E293B);
+            }
         }
 
         canvas.draw_cursor(self.mouse_x, self.mouse_y);
@@ -917,6 +1362,14 @@ impl DesktopState {
                 canvas.fill_rounded_rect(x + 9, y + 16, size - 18, size - 25, 2, 0xFFFBEB, 235);
                 canvas.fill_rect_alpha(x + 13, y + 20, size - 26, 1, 0xD97706, 190);
                 canvas.fill_rect_alpha(x + 13, y + 24, size - 30, 1, 0xD97706, 160);
+            }
+            WindowId::Notepad => {
+                canvas.fill_rounded_rect(x, y, size, size, r, 0x2563EB, 245);
+                canvas.draw_rounded_outline(x, y, size, size, r, 0xBFDBFE, 200);
+                canvas.fill_rounded_rect(x + 8, y + 7, size - 16, size - 14, 2, 0xFFFFFF, 255);
+                for row in 0..4 {
+                    canvas.fill_rect_alpha(x + 13, y + 12 + row * 5, size - 26, 1, 0x64748B, 230);
+                }
             }
             WindowId::SysInfo => {
                 // Teal-blue glass card + rising metric bars + live EKG pulse line.
@@ -961,6 +1414,7 @@ impl DesktopState {
         let label = match id {
             WindowId::Terminal => "Terminal",
             WindowId::Files => "Dosyalar",
+            WindowId::Notepad => "Not Defteri",
             WindowId::SysInfo => "Monitor",
             WindowId::About => "Hakkinda",
         };
@@ -976,10 +1430,10 @@ impl DesktopState {
         canvas.fill_rect_alpha(0, bar_y, self.width, 1, 0x64748B, 125);
 
         // Centered Start button + app icons.
-        let cluster_x = (self.width - 268) / 2;
+        let cluster_x = (self.width - 320) / 2;
         // Windows 11-style centered app strip; no floating dock pill.
-        canvas.fill_rounded_rect(cluster_x + 48, bar_y + 5, 220, 38, 8, 0x263445, 220);
-        canvas.draw_rounded_outline(cluster_x + 48, bar_y + 5, 220, 38, 8, 0x46576A, 100);
+        canvas.fill_rounded_rect(cluster_x + 48, bar_y + 5, 272, 38, 8, 0x263445, 220);
+        canvas.draw_rounded_outline(cluster_x + 48, bar_y + 5, 272, 38, 8, 0x46576A, 100);
         let start_bg = if self.start_menu_open {
             0x1D4ED8
         } else if self.hover == HoverTarget::StartBtn {
@@ -1002,6 +1456,7 @@ impl DesktopState {
         for (i, id) in [
             WindowId::Terminal,
             WindowId::Files,
+            WindowId::Notepad,
             WindowId::SysInfo,
             WindowId::About,
         ]
@@ -1062,16 +1517,28 @@ impl DesktopState {
         canvas.fill_rounded_rect(mx + 18, my + 16, START_MENU_W - 36, 32, 8, 0x2D3A49, 255);
         canvas.draw_rounded_outline(mx + 18, my + 16, START_MENU_W - 36, 32, 8, 0x526174, 180);
         canvas.fill_circle_aa(mx + 34, my + 32, 5, 0x94A3B8, 255);
-        canvas.draw_text(mx + 48, my + 28, "Zeld OS'da ara...", 0x94A3B8);
+        let search_label = if self.start_search.is_empty() {
+            "Uygulamalarda ara...".to_owned()
+        } else {
+            format!("Ara: {}", self.start_search)
+        };
+        canvas.draw_text(mx + 48, my + 28, &search_label, 0x94A3B8);
 
         canvas.draw_text(mx + 22, my + 64, "Sabitlenenler", 0xF8FAFC);
 
-        let items = [
+        let all_items = [
             (WindowId::Terminal, "Terminal"),
             (WindowId::Files, "Dosyalar"),
+            (WindowId::Notepad, "Not Defteri"),
             (WindowId::SysInfo, "Monitor"),
             (WindowId::About, "Hakkinda"),
         ];
+        let query = self.start_search.to_lowercase();
+        let items: Vec<(WindowId, &str)> = all_items
+            .into_iter()
+            .filter(|(_, label)| query.is_empty() || label.to_lowercase().contains(&query))
+            .take(4)
+            .collect();
         for (i, (id, label)) in items.into_iter().enumerate() {
             let tx = mx + 22 + (i as i32) * START_TILE_STEP;
             let ty = my + START_TILE_Y;
@@ -1227,6 +1694,63 @@ impl DesktopState {
         let bx = win.x + 14;
         let by = win.y + TITLEBAR_H + 12;
         match win.id {
+            WindowId::Notepad => {
+                canvas.fill_rounded_rect(
+                    win.x + 8,
+                    win.y + TITLEBAR_H + 4,
+                    win.w - 16,
+                    win.h - TITLEBAR_H - 12,
+                    6,
+                    0xF8FAFC,
+                    255,
+                );
+                canvas.fill_rounded_rect(bx, win.y + TITLEBAR_H + 10, 64, 24, 5, 0xE2E8F0, 255);
+                canvas.draw_text(bx + 16, win.y + TITLEBAR_H + 18, "Ac", 0x1E293B);
+                canvas.fill_rounded_rect(
+                    bx + 72,
+                    win.y + TITLEBAR_H + 10,
+                    72,
+                    24,
+                    5,
+                    0x2563EB,
+                    255,
+                );
+                canvas.draw_text(bx + 84, win.y + TITLEBAR_H + 18, "Kaydet", 0xFFFFFF);
+                let mut ly = by + 30;
+                for line in self.notepad_text.lines().take(14) {
+                    canvas.draw_text(bx + 4, ly, line, 0x1E293B);
+                    ly += 18;
+                }
+                if let Some((start, end)) = self.notepad_selection {
+                    let low = start.min(end).min(self.notepad_text.len());
+                    let high = start.max(end).min(self.notepad_text.len());
+                    if low < high {
+                        let selected = &self.notepad_text[low..high];
+                        let width = (selected.len() as i32 * GLYPH_W as i32).min(win.w - 24);
+                        canvas.fill_rect_alpha(bx + 4, by, width, 8, 0x2563EB, 110);
+                    }
+                }
+                canvas.draw_text(
+                    bx,
+                    win.y + win.h - 22,
+                    &format!(
+                        "{}{}",
+                        self.notepad_filename,
+                        if self.notepad_dirty { "  *" } else { "" }
+                    ),
+                    0x64748B,
+                );
+                if self.notepad_context_open {
+                    let mx = self.notepad_context_x.min(win.x + win.w - 150);
+                    let my = self.notepad_context_y.min(win.y + win.h - 78);
+                    canvas.draw_soft_shadow(mx, my, 140, 68, 8, 2);
+                    canvas.fill_rounded_rect(mx, my, 140, 68, 8, 0xF8FAFC, 255);
+                    canvas.draw_rounded_outline(mx, my, 140, 68, 8, 0x94A3B8, 160);
+                    canvas.draw_text(mx + 12, my + 12, "Kes", 0x1E293B);
+                    canvas.draw_text(mx + 12, my + 30, "Kopyala", 0x1E293B);
+                    canvas.draw_text(mx + 12, my + 48, "Yapistir", 0x1E293B);
+                }
+            }
             WindowId::Files => {
                 let cy = win.y + TITLEBAR_H + 6;
                 let content_h = win.h - TITLEBAR_H - 14;
@@ -1490,6 +2014,7 @@ mod tests {
     #[test]
     fn desktop_drags_minimizes_restores_and_runs_neofetch() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
+        desktop.open_and_focus(WindowId::Terminal);
         let mut canvas = Canvas::new(800, 600);
         assert!(desktop.render_dirty(&mut canvas).is_some());
         assert!(!desktop.is_dirty());
@@ -1558,12 +2083,75 @@ mod tests {
     }
 
     #[test]
+    fn notepad_copy_cut_paste_selection() {
+        let mut desktop = DesktopState::new(800, 600, test_snapshot());
+        desktop.notepad_text = "ZELD NOT".to_owned();
+        desktop.notepad_selection = Some((0, 4));
+        desktop.copy_notepad_selection();
+        assert_eq!(desktop.notepad_clipboard, "ZELD");
+        desktop.cut_notepad_selection();
+        assert_eq!(desktop.notepad_text, " NOT");
+        desktop.notepad_selection = Some((1, 1));
+        desktop.paste_notepad_selection();
+        assert_eq!(desktop.notepad_text, " ZELDNOT");
+    }
+
+    #[test]
+    fn desktop_starts_without_floating_app_windows() {
+        let desktop = DesktopState::new(1280, 720, test_snapshot());
+        assert!(desktop.windows.iter().all(|window| !window.open));
+    }
+
+    #[test]
+    fn start_search_finds_notepad() {
+        let mut desktop = DesktopState::new(800, 600, test_snapshot());
+        let bar_y = 600 - TASKBAR_H;
+        let cluster_x = (800 - 320) / 2;
+        desktop.mouse_x = cluster_x + 20;
+        desktop.mouse_y = bar_y + 20;
+        desktop.handle_mouse(MouseEvent {
+            dx: 0,
+            dy: 0,
+            left: true,
+            right: false,
+            middle: false,
+        });
+        assert!(desktop.start_menu_open);
+        for ch in "not".chars() {
+            desktop.handle_key(KeyEvent::Char(ch));
+        }
+        desktop.handle_key(KeyEvent::Enter);
+        assert!(desktop.is_visible(WindowId::Notepad));
+        assert!(!desktop.start_menu_open);
+    }
+
+    #[test]
+    fn notepad_edits_saves_and_opens_from_ui_state() {
+        let mut desktop = DesktopState::new(800, 600, test_snapshot());
+        desktop.open_and_focus(WindowId::Notepad);
+        assert!(desktop.is_visible(WindowId::Notepad));
+
+        desktop.handle_key(KeyEvent::Enter);
+        desktop.handle_key(KeyEvent::Char('A'));
+        desktop.handle_key(KeyEvent::Char('B'));
+        assert!(desktop.notepad_text.ends_with("AB\n") || desktop.notepad_text.ends_with("AB"));
+
+        desktop.notepad_filename = "zeld.txt".to_owned();
+        desktop.notepad_dirty = true;
+        desktop.execute_command("save zeld.txt");
+        assert_eq!(desktop.notepad_filename, "zeld.txt");
+
+        desktop.execute_command("open zeld.txt");
+        assert_eq!(desktop.notepad_filename, "zeld.txt");
+    }
+
+    #[test]
     fn start_menu_toggles_and_launches_about_window() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
         assert!(!desktop.start_menu_open);
 
         // Click centered Start button in taskbar.
-        let cluster_x = (800 - 268) / 2;
+        let cluster_x = (800 - 320) / 2;
         let bar_y = 600 - TASKBAR_H;
         desktop.mouse_x = cluster_x + 20;
         desktop.mouse_y = bar_y + 20;
@@ -1576,7 +2164,7 @@ mod tests {
         });
         assert!(desktop.start_menu_open);
 
-        // Release, then click "Hakkinda" tile (index 2).
+        // Release, then click "Hakkinda" tile (index 4).
         desktop.handle_mouse(MouseEvent {
             dx: 0,
             dy: 0,
@@ -1586,7 +2174,7 @@ mod tests {
         });
         let mx = (800 - START_MENU_W) / 2;
         let my = bar_y - START_MENU_H - 10;
-        desktop.mouse_x = mx + 22 + 3 * START_TILE_STEP + START_TILE_W / 2;
+        desktop.mouse_x = mx + 22 + 4 * START_TILE_STEP + START_TILE_W / 2;
         desktop.mouse_y = my + START_TILE_Y + START_TILE_H / 2;
         desktop.handle_mouse(MouseEvent {
             dx: 0,
@@ -1635,7 +2223,7 @@ mod tests {
     #[test]
     fn start_menu_power_buttons_request_restart_and_shutdown() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
-        let cluster_x = (800 - 268) / 2;
+        let cluster_x = (800 - 320) / 2;
         let bar_y = 600 - TASKBAR_H;
         let mx = (800 - START_MENU_W) / 2;
         let my = bar_y - START_MENU_H - 10;

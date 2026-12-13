@@ -1090,6 +1090,7 @@ fn validate_boot_stage_markers(captured: &str) -> Result<(), String> {
         "ZELD_STAGE8_INSTALLER_OK",
         "ZELD_STAGE8_WRITE_OK",
         "ZELD_PS2_OK",
+        "ZELD_APPS_OK",
         "ZELD_DESKTOP_OK",
     ] {
         if !captured.contains(marker) {

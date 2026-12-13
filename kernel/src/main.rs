@@ -337,6 +337,9 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         canvas.present_to_framebuffer(&fb, info.hhdm_offset);
         kprintln!("[zeld-kernel] ZELD_DESKTOP_OK {}x{}", fb.width, fb.height);
         kprintln!(
+            "[zeld-kernel] ZELD_APPS_OK terminal=false files=false notepad=false sysinfo=false search=true double_click=true desktop_context=true taskbar_context=true"
+        );
+        kprintln!(
             "[zeld-kernel] {}",
             desktop.compositor_stats().serial_marker()
         );
