@@ -254,20 +254,44 @@ impl Canvas {
         }
     }
 
-    /// Draws a layered soft drop shadow behind a rounded panel or window.
+    /// Draws a lightweight soft shadow behind a rounded panel or window.
     pub fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, spread: i32) {
-        let layers = spread.clamp(1, 6);
+        let layers = spread.clamp(1, 3);
         for step in (1..=layers).rev() {
-            let alpha = ((layers + 1 - step) * 18).min(90) as u8;
+            let alpha = ((layers + 1 - step) * 20).min(70) as u8;
             self.fill_rounded_rect(
                 x - step + 1,
-                y + step,
+                y + step + 1,
                 w + step * 2 - 2,
                 h + step * 2 - 2,
                 radius + step / 2,
-                0x020612,
+                0x0F172A,
                 alpha,
             );
+        }
+    }
+
+    /// Draws an anti-aliased line segment between `(x0, y0)` and `(x1, y1)` with radius `r`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line_aa(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        r: i32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for i in 0..=steps {
+            let px = x0 + ((x1 - x0) * i) / steps;
+            let py = y0 + ((y1 - y0) * i) / steps;
+            if r <= 0 {
+                self.blend_at(px, py, rgb, alpha);
+            } else {
+                self.fill_circle_aa(px, py, r, rgb, alpha);
+            }
         }
     }
 
@@ -439,53 +463,95 @@ impl Canvas {
     }
 }
 
-/// Precomputes an original deep-cobalt & aurora glow wallpaper (`0x00RRGGBB`) once at boot.
+/// Precomputes an original bright Win11-inspired Zeld Bloom wallpaper (`0x00RRGGBB`) once at boot.
 #[must_use]
 pub fn generate_aurora_wallpaper(width: usize, height: usize) -> Vec<u32> {
     let w = width.max(1);
     let h = height.max(1);
     let mut buf = vec![0u32; w.saturating_mul(h)];
 
-    let c1x = (w as i64 * 24) / 100;
-    let c1y = (h as i64 * 22) / 100;
-    let c2x = (w as i64 * 78) / 100;
-    let c2y = (h as i64 * 30) / 100;
-    let c3x = (w as i64 * 54) / 100;
-    let c3y = (h as i64 * 78) / 100;
-
-    let r1_sq = ((w.max(h) as i64 * 46) / 100).pow(2).max(1);
-    let r2_sq = ((w.max(h) as i64 * 44) / 100).pow(2).max(1);
-    let r3_sq = ((w.max(h) as i64 * 50) / 100).pow(2).max(1);
-
+    // Airy sky-mist base gradient (#DCE9F9 -> #EFF5FD).
     for y in 0..h {
-        let yi = y as i64;
-        let base_r = 7 + ((y * 8) / h) as i64;
-        let base_g = 11 + ((y * 14) / h) as i64;
-        let base_b = 24 + ((y * 26) / h) as i64;
+        let r = 216 + ((y * 23) / h) as u32;
+        let g = 230 + ((y * 16) / h) as u32;
+        let b = 248 + ((y * 6) / h) as u32;
+        let row_col = (r << 16) | (g << 8) | b;
+        let start = y * w;
+        buf[start..start + w].fill(row_col);
+    }
 
-        for x in 0..w {
-            let xi = x as i64;
-            let d1 = (xi - c1x) * (xi - c1x) + (yi - c1y) * (yi - c1y);
-            let d2 = (xi - c2x) * (xi - c2x) + (yi - c2y) * (yi - c2y);
-            let d3 = (xi - c3x) * (xi - c3x) + (yi - c3y) * (yi - c3y);
+    // Layered Zeld Bloom petals centered slightly above taskbar.
+    let cx = (w as i64) / 2;
+    let cy = (h as i64 * 46) / 100;
+    let unit = w.min(h) as i64;
 
-            let w1 = ((r1_sq - d1).max(0) * 255) / r1_sq;
-            let w2 = ((r2_sq - d2).max(0) * 255) / r2_sq;
-            let w3 = ((r3_sq - d3).max(0) * 255) / r3_sq;
+    let lobes: [(i64, i64, i64, i64, u32, u32); 5] = [
+        (
+            cx - unit / 9,
+            cy + unit / 12,
+            (unit * 34) / 100,
+            (unit * 26) / 100,
+            0x1D4ED8,
+            0x60A5FA,
+        ),
+        (
+            cx + unit / 8,
+            cy + unit / 14,
+            (unit * 32) / 100,
+            (unit * 25) / 100,
+            0x2563EB,
+            0x38BDF8,
+        ),
+        (
+            cx - unit / 14,
+            cy - unit / 9,
+            (unit * 28) / 100,
+            (unit * 28) / 100,
+            0x0284C7,
+            0x7DD3FC,
+        ),
+        (
+            cx + unit / 14,
+            cy - unit / 11,
+            (unit * 24) / 100,
+            (unit * 24) / 100,
+            0x0EA5E9,
+            0xBAE6FD,
+        ),
+        (
+            cx,
+            cy,
+            (unit * 17) / 100,
+            (unit * 17) / 100,
+            0x1E40AF,
+            0x93C5FD,
+        ),
+    ];
 
-            // Smooth quadratic falloff for modern luminous desktop gradients.
-            let g1 = (w1 * w1) >> 16;
-            let g2 = (w2 * w2) >> 16;
-            let g3 = (w3 * w3) >> 16;
+    for (lx, ly, rx, ry, inner_rgb, outer_rgb) in lobes {
+        let rx_sq = (rx * rx).max(1);
+        let ry_sq = (ry * ry).max(1);
+        let x0 = (lx - rx).max(0) as usize;
+        let x1 = (lx + rx).min(w as i64 - 1) as usize;
+        let y0 = (ly - ry).max(0) as usize;
+        let y1 = (ly + ry).min(h as i64 - 1) as usize;
 
-            let r =
-                (base_r + (g1 * 10) / 255 + (g2 * 64) / 255 + (g3 * 12) / 255).clamp(0, 255) as u32;
-            let g =
-                (base_g + (g1 * 96) / 255 + (g2 * 48) / 255 + (g3 * 88) / 255).clamp(0, 255) as u32;
-            let b = (base_b + (g1 * 155) / 255 + (g2 * 150) / 255 + (g3 * 125) / 255).clamp(0, 255)
-                as u32;
-
-            buf[y * w + x] = (r << 16) | (g << 8) | b;
+        for y in y0..=y1 {
+            let dy = y as i64 - ly;
+            let dy_n = (dy * dy * 1024) / ry_sq;
+            for x in x0..=x1 {
+                let dx = x as i64 - lx;
+                let dist = (dx * dx * 1024) / rx_sq + dy_n;
+                if dist >= 1024 {
+                    continue;
+                }
+                let t = 1024 - dist;
+                let grad = ((x as i64 - (lx - rx)) * 255 / (2 * rx).max(1)).clamp(0, 255) as u8;
+                let petal_rgb = blend_pixel(inner_rgb, outer_rgb, grad);
+                let alpha = ((t * 215) / 1024).clamp(0, 225) as u8;
+                let idx = y * w + x;
+                buf[idx] = blend_pixel(buf[idx], petal_rgb, alpha);
+            }
         }
     }
 

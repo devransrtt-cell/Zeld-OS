@@ -359,7 +359,7 @@ fn init_gop_and_render(serial: &mut SerialPort) -> uefi::Result<Option<Framebuff
     let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>()?;
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(gop_handle)?;
 
-    // Prefer 1024x768 (or largest <= 1024x768 linear mode) so VM windows fit standard screens.
+    // Prefer 800x600 (or largest <= 1024x768 linear mode) so the VM window and taskbar fit cleanly.
     let best_mode = gop
         .modes()
         .filter(|m| {
@@ -373,7 +373,7 @@ fn init_gop_and_render(serial: &mut SerialPort) -> uefi::Result<Option<Framebuff
         })
         .max_by_key(|m| {
             let (w, h) = m.info().resolution();
-            (usize::from(w == 1024 && h == 768), w * h)
+            (usize::from(w == 800 && h == 600), w * h)
         });
     if let Some(mode) = best_mode {
         let _ = gop.set_mode(&mode);

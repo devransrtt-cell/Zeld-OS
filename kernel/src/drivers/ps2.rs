@@ -385,7 +385,7 @@ mod native {
     /// Drains any pending bytes currently sitting in the 8042 output buffer.
     pub fn poll_hardware() {
         let mut state = PS2_STATE.lock();
-        for _ in 0..32 {
+        for _ in 0..256 {
             // SAFETY: Reading 8042 status port `0x64` is side-effect free.
             let status = unsafe { inb(PORT_STATUS_CMD) };
             if (status & STATUS_OUT_FULL) == 0 {
