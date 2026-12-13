@@ -20,11 +20,50 @@ const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+const PT_DYNAMIC: u32 = 2;
 const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 const MAX_PHDRS: u16 = 64;
+
+/// Dynamic section tag constants.
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const _DT_PLTRELSZ: u64 = 2;
+const _DT_PLTGOT: u64 = 3;
+const _DT_HASH: u64 = 4;
+const DT_STRTAB: u64 = 5;
+const _DT_SYMTAB: u64 = 6;
+const _DT_RELA: u64 = 7;
+const _DT_RELASZ: u64 = 8;
+const _DT_RELAENT: u64 = 9;
+const DT_STRSZ: u64 = 10;
+const _DT_SYMENT: u64 = 11;
+const _DT_INIT: u64 = 12;
+const _DT_FINI: u64 = 13;
+const _DT_SONAME: u64 = 14;
+const _DT_RPATH: u64 = 15;
+const _DT_SYMBOLIC: u64 = 16;
+const _DT_REL: u64 = 17;
+const _DT_RELSZ: u64 = 18;
+const _DT_RELENT: u64 = 19;
+const _DT_PLTREL: u64 = 20;
+const _DT_DEBUG: u64 = 21;
+const _DT_TEXTREL: u64 = 22;
+const _DT_JMPREL: u64 = 23;
+const _DT_BIND_NOW: u64 = 24;
+const _DT_INIT_ARRAY: u64 = 25;
+const _DT_FINI_ARRAY: u64 = 26;
+const _DT_INIT_ARRAYSZ: u64 = 27;
+const _DT_FINI_ARRAYSZ: u64 = 28;
+const _DT_RUNPATH: u64 = 29;
+const _DT_FLAGS: u64 = 30;
+const _DT_ENCODING: u64 = 32;
+const _DT_PREINIT_ARRAY: u64 = 32;
+const _DT_PREINIT_ARRAYSZ: u64 = 33;
+const _DT_SYMTAB_SHNDX: u64 = 34;
+const DYN_ENTRY_SIZE: usize = 16;
 
 /// ELF parsing error taxonomy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +108,33 @@ impl LoadSegment {
     }
 }
 
+/// A single dynamic section entry (DT_*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicEntry {
+    pub tag: u64,
+    pub val: u64,
+}
+
+impl DynamicEntry {
+    #[must_use]
+    pub fn is_needed(&self) -> bool {
+        self.tag == DT_NEEDED
+    }
+    #[must_use]
+    pub fn needed_offset(&self) -> u32 {
+        self.val as u32
+    }
+}
+
 /// Parsed ELF64 image summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfImage {
     pub entry: u64,
     pub segments: Vec<LoadSegment>,
     pub interpreter: Option<String>,
+    pub dynamic: Vec<DynamicEntry>,
+    pub dynstr_offset: u64,
+    pub dynstr_size: u64,
 }
 
 impl ElfImage {
@@ -106,6 +166,37 @@ impl ElfImage {
         self.segments
             .iter()
             .any(|segment| segment.executable() && segment.contains(self.entry))
+    }
+
+    /// Returns the list of needed shared libraries (DT_NEEDED) by reading
+    /// the string table at `dynstr_offset` with size `dynstr_size`.
+    pub fn needed_libraries(&self, file_data: &[u8]) -> alloc::vec::Vec<alloc::string::String> {
+        let mut libs = alloc::vec::Vec::new();
+        if self.dynstr_offset == 0 || self.dynstr_size == 0 {
+            return libs;
+        }
+        let start = self.dynstr_offset as usize;
+        let end = start.saturating_add(self.dynstr_size as usize);
+        if end > file_data.len() {
+            return libs;
+        }
+        let strtab = &file_data[start..end];
+        for entry in &self.dynamic {
+            if entry.is_needed() {
+                let offset = entry.needed_offset() as usize;
+                if offset < strtab.len() {
+                    let null_pos = strtab[offset..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .unwrap_or(strtab.len() - offset);
+                    let name = core::str::from_utf8(&strtab[offset..offset + null_pos]);
+                    if let Ok(name) = name {
+                        libs.push(alloc::string::ToString::to_string(name));
+                    }
+                }
+            }
+        }
+        libs
     }
 }
 
@@ -167,47 +258,71 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 
     let mut segments = Vec::new();
     let mut interpreter = None;
+    let mut dynamic = Vec::new();
+    let mut dynstr_offset = 0u64;
+    let mut dynstr_size = 0u64;
+
     for index in 0..phnum {
         let base = (phoff as usize) + usize::from(index) * PHDR_SIZE;
         let header = &bytes[base..base + PHDR_SIZE];
-        if u32_at(header, 0)? != PT_LOAD {
-            if u32_at(header, 0)? == PT_INTERP {
-                let offset = u64_at(header, 8)?;
-                let filesz = u64_at(header, 32)?;
-                let start = offset as usize;
-                let end = start.saturating_add(filesz as usize);
-                if end > bytes.len() {
-                    return Err(ElfError::BadHeader);
-                }
-                let raw = &bytes[start..end];
-                let len = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-                interpreter = core::str::from_utf8(&raw[..len])
-                    .ok()
-                    .map(alloc::string::ToString::to_string);
+        let ptype = u32_at(header, 0)?;
+        if ptype == PT_LOAD {
+            let offset = u64_at(header, 8)?;
+            let vaddr = u64_at(header, 16)?;
+            let filesz = u64_at(header, 32)?;
+            let memsz = u64_at(header, 40)?;
+            let flags = u32_at(header, 4)?;
+            if filesz > memsz
+                || offset
+                    .checked_add(filesz)
+                    .is_none_or(|end| end > bytes.len() as u64)
+                || vaddr.checked_add(memsz).is_none()
+                || vaddr == 0
+            {
+                return Err(ElfError::BadSegment);
             }
-            continue;
+            segments.push(LoadSegment {
+                vaddr,
+                memsz,
+                filesz,
+                offset,
+                flags,
+            });
+        } else if ptype == PT_INTERP {
+            let offset = u64_at(header, 8)?;
+            let filesz = u64_at(header, 32)?;
+            let start = offset as usize;
+            let end = start.saturating_add(filesz as usize);
+            if end > bytes.len() {
+                return Err(ElfError::BadHeader);
+            }
+            let raw = &bytes[start..end];
+            let len = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+            interpreter = core::str::from_utf8(&raw[..len])
+                .ok()
+                .map(alloc::string::ToString::to_string);
+        } else if ptype == PT_DYNAMIC {
+            let offset = u64_at(header, 8)?;
+            let filesz = u64_at(header, 32)?;
+            let start = offset as usize;
+            let end = start.saturating_add(filesz as usize);
+            if end > bytes.len() || filesz % DYN_ENTRY_SIZE as u64 != 0 {
+                return Err(ElfError::BadHeader);
+            }
+            for i in (start..end).step_by(DYN_ENTRY_SIZE) {
+                let tag = u64_at(bytes, i)?;
+                let val = u64_at(bytes, i + 8)?;
+                if tag == DT_NULL {
+                    break;
+                }
+                if tag == DT_STRTAB {
+                    dynstr_offset = val;
+                } else if tag == DT_STRSZ {
+                    dynstr_size = val;
+                }
+                dynamic.push(DynamicEntry { tag, val });
+            }
         }
-        let offset = u64_at(header, 8)?;
-        let vaddr = u64_at(header, 16)?;
-        let filesz = u64_at(header, 32)?;
-        let memsz = u64_at(header, 40)?;
-        let flags = u32_at(header, 4)?;
-        if filesz > memsz
-            || offset
-                .checked_add(filesz)
-                .is_none_or(|end| end > bytes.len() as u64)
-            || vaddr.checked_add(memsz).is_none()
-            || vaddr == 0
-        {
-            return Err(ElfError::BadSegment);
-        }
-        segments.push(LoadSegment {
-            vaddr,
-            memsz,
-            filesz,
-            offset,
-            flags,
-        });
     }
     if segments.is_empty() {
         return Err(ElfError::BadSegment);
@@ -217,6 +332,9 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         entry,
         segments,
         interpreter,
+        dynamic,
+        dynstr_offset,
+        dynstr_size,
     };
     if !image.entry_in_executable() {
         return Err(ElfError::BadEntry);
