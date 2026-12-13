@@ -120,6 +120,11 @@ impl Canvas {
         &self.pixels
     }
 
+    /// Restores a rectangular region from the pre-rendered wallpaper.
+    pub fn restore_wallpaper_rect(&mut self, wallpaper: &[u32], rect: Rect) {
+        self.blit_wallpaper_rect(wallpaper, rect);
+    }
+
     /// Copies only `rect` from a matching `width x height` pre-rendered wallpaper buffer.
     pub fn blit_wallpaper_rect(&mut self, wallpaper: &[u32], rect: Rect) {
         let Some(clamped) = rect.clamp(self.width, self.height) else {
@@ -381,6 +386,36 @@ impl Canvas {
                     let rem = (outer_sq - dist_sq).clamp(0, span);
                     ((u32::from(alpha) * rem as u32) / span as u32) as u8
                 };
+                self.blend_at(cx + dx, cy + dy, rgb, cov);
+            }
+        }
+    }
+
+    /// Draws an anti-aliased circular outline ring centered at `(cx, cy)`.
+    pub fn draw_circle_outline_aa(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        thickness: i32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if radius <= 0 || thickness <= 0 || alpha == 0 {
+            return;
+        }
+        let outer = radius + thickness;
+        let inner_sq = (radius as i64) * (radius as i64);
+        let outer_sq = (outer as i64) * (outer as i64);
+        for dy in -outer..=outer {
+            for dx in -outer..=outer {
+                let dist_sq = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64);
+                if dist_sq < inner_sq || dist_sq >= outer_sq {
+                    continue;
+                }
+                let span = (outer_sq - inner_sq).max(1);
+                let rem = (outer_sq - dist_sq).clamp(0, span);
+                let cov = ((u32::from(alpha) * rem as u32) / span as u32) as u8;
                 self.blend_at(cx + dx, cy + dy, rgb, cov);
             }
         }

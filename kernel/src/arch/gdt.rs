@@ -167,6 +167,12 @@ impl CpuGdt {
     pub fn set_rsp0(&mut self, rsp0: u64) {
         self.tss.rsp[0] = rsp0;
     }
+
+    /// Returns the virtual address of `tss.rsp[0]` for fast per-CPU context switches.
+    #[must_use]
+    pub fn rsp0_ptr(&mut self) -> u64 {
+        &raw mut self.tss.rsp[0] as u64
+    }
 }
 
 impl Default for CpuGdt {

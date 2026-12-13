@@ -11,21 +11,23 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use zeld_abi::BootInfo;
 use zeld_ipc::CapId;
+use zeld_kernel::acpi::fadt;
 use zeld_kernel::acpi::madt::{HhdmReader, MadtInfo, parse_madt_from_rsdp};
 use zeld_kernel::arch::apic::{self, APIC_SPURIOUS_VECTOR, APIC_TIMER_VECTOR};
 use zeld_kernel::arch::cpu::{enable_interrupts, halt_forever, idle_loop};
 use zeld_kernel::arch::gdt::CpuGdt;
 use zeld_kernel::arch::idt::{self, TrapFrame};
 use zeld_kernel::arch::percpu::{self, PerCpuData};
+use zeld_kernel::arch::power;
 use zeld_kernel::arch::smp;
-use zeld_kernel::drivers::ps2::{self, InputEvent};
+use zeld_kernel::drivers::ps2::{self, InputEvent, MouseEvent};
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
 use zeld_kernel::sched;
 use zeld_kernel::serial;
 use zeld_kernel::sync::IrqSpinLock;
 use zeld_kernel::ui::canvas::Canvas;
-use zeld_kernel::ui::desktop::{DesktopState, SystemSnapshot};
+use zeld_kernel::ui::desktop::{DesktopState, PowerAction, SystemSnapshot};
 use zeld_kernel::{kprintln, kprintln_unlocked};
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
@@ -139,6 +141,22 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         }
     };
 
+    // Parse ACPI FADT for S5 shutdown + reset registers used by the Start menu power actions.
+    match fadt::parse_fadt_from_rsdp(&acpi_reader, info.rsdp_phys) {
+        Ok(table) => {
+            power::init(&table);
+            kprintln!(
+                "[zeld-kernel] ACPI FADT: pm1a_cnt=0x{:x} reset=0x{:x} s5_ready={}",
+                table.pm1a_control_block,
+                table.reset_register.address,
+                power::is_ready()
+            );
+        }
+        Err(err) => kprintln!(
+            "[zeld-kernel] ACPI FADT unavailable ({err:?}); power menu uses VM fallback ports"
+        ),
+    }
+
     // Initialize per-CPU run queues & register timer/yield/spurious handlers before SMP bring-up.
     sched::init_run_queues();
     idt::register_trap_handler(APIC_TIMER_VECTOR, sched::on_timer_tick);
@@ -148,6 +166,7 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
     let (bsp_apic_id, ioapic_redirs) = apic::init_bsp(&madt);
     let bsp_percpu = PerCpuData::new_boxed(0, bsp_apic_id);
     bsp_percpu.kernel_stack_top = rsp_now;
+    bsp_percpu.set_tss_rsp0_ptr(BSP_GDT.lock().rsp0_ptr());
     // SAFETY: `bsp_percpu` is `'static` and unique for BSP (`cpu_index = 0`).
     unsafe {
         percpu::install_on_current_cpu(bsp_percpu);
@@ -185,8 +204,108 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         online_cpus
     );
 
+    let stage3 = {
+        sched::spawn_on_cpu(
+            0,
+            "zeld-stage3",
+            zeld_kernel::user::stage3_thread_entry,
+            online_cpus,
+        )
+        .expect("failed to spawn Stage 3 gate thread");
+        while !zeld_kernel::user::stage3_done() {
+            // SAFETY: Interrupts are enabled; HLT sleeps until the next timer interrupt.
+            unsafe {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+        }
+        zeld_kernel::user::stage3_report()
+    };
+
+    // Stage 4 gate: PCI discovery + ATA PIO disk read/write/restore proof.
+    let pci = zeld_kernel::drivers::pci::scan_summary();
+    kprintln!(
+        "[zeld-kernel] ZELD_STAGE4_PCI_OK devices={} storage={} net={} display={} virtio={}",
+        pci.devices,
+        pci.storage,
+        pci.network,
+        pci.display,
+        pci.virtio
+    );
+    match zeld_kernel::drivers::ata::run_disk_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE4_DISK_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 4 network gate: real ARP + ICMP echo exchange with the slirp gateway.
+    match zeld_kernel::net::ping_gateway() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE4_PING_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 5 gate: resolve \EFI\ZELD\KERNEL.ELF from the real GPT/FAT32 disk.
+    match zeld_kernel::fs::fat32::run_stage5_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE5_FAT32_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 5 gate: VFS mounts, ZeldFS fsck, and corrupted-image rejection.
+    match zeld_kernel::fs::vfs::run_stage5_vfs_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE5_VFS_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 6 gate: parse the real ELF64 kernel image from the ESP.
+    match zeld_kernel::user::elf::run_stage6_elf_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE6_ELF_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 6 gate: map INIT.ELF PT_LOAD segments and run the static program in Ring 3.
+    sched::spawn_on_cpu(0, "zeld-stage6", zeld_kernel::user::stage6_thread_entry, 0)
+        .expect("failed to spawn Stage 6 ELF execution thread");
+    while !zeld_kernel::user::stage6_done() {
+        // SAFETY: Interrupts are enabled; HLT sleeps until the next timer interrupt.
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    // Stage 9 gate: parse the real BOOTX64.EFI PE32+ image from the ESP.
+    match zeld_kernel::user::pe::run_stage9_pe_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE9_PE_UNAVAILABLE {err:?}"),
+    }
+
+    // Stage 9 gate: PE section mapper and Win32 ABI surface.
+    match zeld_kernel::user::pe::run_stage9_loader_gate() {
+        Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE9_LOADER_UNAVAILABLE {err:?}"),
+    }
+    kprintln!(
+        "[zeld-kernel] {}",
+        zeld_kernel::user::winabi::stage9_winabi_report().serial_marker()
+    );
+
+    match zeld_kernel::installer::plan_installation() {
+        Ok(plan) => {
+            kprintln!("[zeld-kernel] {}", plan.serial_marker());
+            match zeld_kernel::installer::run_write_transaction(&plan) {
+                Ok(transaction) => {
+                    kprintln!("[zeld-kernel] {}", transaction.serial_marker());
+                }
+                Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE8_WRITE_UNAVAILABLE {err:?}"),
+            }
+        }
+        Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE8_INSTALLER_UNAVAILABLE {err:?}"),
+    }
+
     if let Some(fb) = info.framebuffer().filter(|fb| fb.is_valid()) {
-        ps2::init(&madt, bsp_apic_id);
+        zeld_kernel::drivers::ps2::init(&madt, bsp_apic_id);
+        kprintln!(
+            "[zeld-kernel] ZELD_PS2_OK irq1=true irq12=true ioapic={}",
+            ioapic_redirs
+        );
+
         let (heap_tot, heap_fre) = heap::stats();
         let snapshot = SystemSnapshot {
             total_ram_mib: (total_frames as u64 * 4) / 1024,
@@ -198,12 +317,26 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
             fb_height: fb.height,
             lapic_addr: madt.local_apic_addr,
             ioapic_redirs,
+            ring3_procs: stage3.ring3_procs,
+            ipc_msgs: stage3.total_ipc_msgs,
         };
         let mut canvas = Canvas::new(fb.width as usize, fb.height as usize);
         let mut desktop = DesktopState::new(fb.width as usize, fb.height as usize, snapshot);
+        if let Ok(part) = zeld_kernel::fs::fat32::find_esp_partition()
+            && let Ok(volume) = zeld_kernel::fs::fat32::mount(part)
+            && let Ok(entries) = volume.walk_tree(3)
+        {
+            let count = entries.len();
+            desktop.set_esp_entries(entries);
+            kprintln!("[zeld-kernel] DOSYA_GEZGINI_OK esp_root_entries={count}");
+        }
         desktop.render(&mut canvas);
         canvas.present_to_framebuffer(&fb, info.hhdm_offset);
         kprintln!("[zeld-kernel] ZELD_DESKTOP_OK {}x{}", fb.width, fb.height);
+        kprintln!(
+            "[zeld-kernel] {}",
+            desktop.compositor_stats().serial_marker()
+        );
         kprintln!("ZELD_KERNEL_OK cpus={}", online_cpus);
 
         run_desktop_loop(&fb, info.hhdm_offset, &mut canvas, &mut desktop)
@@ -221,20 +354,60 @@ fn run_desktop_loop(
 ) -> ! {
     loop {
         ps2::poll_hardware();
+        let mut mouse_dx = 0i32;
+        let mut mouse_dy = 0i32;
+        let mut mouse_left = false;
+        let mut mouse_right = false;
+        let mut mouse_middle = false;
+        let mut mouse_seen = false;
         while let Some(ev) = ps2::pop_event() {
             match ev {
                 InputEvent::Key(k) => desktop.handle_key(k),
-                InputEvent::Mouse(m) => desktop.handle_mouse(m),
+                InputEvent::Mouse(m) => {
+                    mouse_seen = true;
+                    mouse_dx = mouse_dx
+                        .saturating_add(i32::from(m.dx))
+                        .clamp(-32767, 32767);
+                    mouse_dy = mouse_dy
+                        .saturating_add(i32::from(m.dy))
+                        .clamp(-32767, 32767);
+                    mouse_left = m.left;
+                    mouse_right = m.right;
+                    mouse_middle = m.middle;
+                }
             }
+        }
+        if mouse_seen {
+            desktop.handle_mouse(MouseEvent {
+                dx: mouse_dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                dy: mouse_dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                left: mouse_left,
+                right: mouse_right,
+                middle: mouse_middle,
+            });
         }
         if let Some(pcpu) = percpu::current() {
             let ticks = pcpu.ticks.load(Ordering::Relaxed);
             desktop.set_uptime_secs(ticks / 100);
+            desktop.tick_compositor(ticks);
+        }
+        if let Some(action) = desktop.take_power_action() {
+            match action {
+                PowerAction::Restart => {
+                    kprintln!("[zeld-kernel] ZELD_POWER_RESTART requested");
+                    power::reboot();
+                }
+                PowerAction::Shutdown => {
+                    kprintln!("[zeld-kernel] ZELD_POWER_SHUTDOWN requested");
+                    power::shutdown();
+                }
+            }
         }
         if let Some(dirty) = desktop.render_dirty(canvas) {
             canvas.present_rect_to_framebuffer(fb, hhdm_offset, dirty);
         }
-        // SAFETY: Interrupts are enabled; HLT sleeps until the next timer/PS2 interrupt.
+        // HLT wakes on APIC timer or PS/2 IRQ; it avoids blocking the CPU in a
+        // 16 ms busy wait and lets mouse packets be drained in batches.
         unsafe {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         }

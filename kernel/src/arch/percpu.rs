@@ -19,6 +19,8 @@ pub struct PerCpuData {
     pub apic_id: u32,
     /// Top of this CPU's dedicated kernel stack.
     pub kernel_stack_top: u64,
+    /// Virtual address of this CPU's `TSS.rsp[0]` slot for fast ring-3->ring-0 updates.
+    pub tss_rsp0_ptr: AtomicU64,
     /// Whether this CPU has completed initialization and is online.
     pub online: AtomicBool,
     /// Total timer ticks observed on this CPU.
@@ -36,6 +38,7 @@ impl PerCpuData {
             cpu_index,
             apic_id,
             kernel_stack_top: 0,
+            tss_rsp0_ptr: AtomicU64::new(0),
             online: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             current_thread: AtomicUsize::new(usize::MAX),
@@ -51,6 +54,28 @@ impl PerCpuData {
     /// Increments and returns this CPU's timer tick counter.
     pub fn record_tick(&self) -> u64 {
         self.ticks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Registers the virtual pointer to this CPU's `TSS.rsp[0]` field.
+    pub fn set_tss_rsp0_ptr(&self, ptr: u64) {
+        self.tss_rsp0_ptr.store(ptr, Ordering::Release);
+    }
+}
+
+/// Updates `TSS.RSP0` on the calling CPU for ring-3 to ring-0 transitions.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn set_current_tss_rsp0(rsp0: u64) {
+    if rsp0 == 0 {
+        return;
+    }
+    if let Some(cpu) = current() {
+        let ptr = cpu.tss_rsp0_ptr.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: `ptr` points to this CPU's `'static` `TaskStateSegment::rsp[0]` (`packed(4)`).
+            unsafe {
+                core::ptr::write_unaligned(ptr as *mut u64, rsp0);
+            }
+        }
     }
 }
 

@@ -253,6 +253,61 @@ impl KernelAddressSpace {
         Ok(pte & PTE_ADDR_MASK)
     }
 
+    /// Copies shared higher-half kernel PML4 entries (`256..512`) from `src_pml4_phys`.
+    ///
+    /// # Safety
+    ///
+    /// `src_pml4_phys` must be a valid PML4 frame mapped via `hhdm_offset`.
+    pub unsafe fn clone_upper_half_from(&mut self, src_pml4_phys: u64) {
+        // SAFETY: Caller guarantees both `src_pml4_phys` and `self.pml4_phys` are valid PML4s.
+        unsafe {
+            let src = self.table_ref(src_pml4_phys);
+            let mut upper = [0u64; 256];
+            upper.copy_from_slice(&src[256..512]);
+            self.table_mut(self.pml4_phys)[256..512].copy_from_slice(&upper);
+        }
+    }
+
+    /// Frees all low-half (`0..256`) user-space page tables and mapped 4 KiB data frames,
+    /// leaving shared higher-half kernel entries untouched, then frees the PML4 itself.
+    pub fn free_user_half_and_pml4<F: FrameSource>(&mut self, frames: &mut F) {
+        for pml4_idx in 0..256 {
+            // SAFETY: Reading our own PML4 via HHDM.
+            let pml4e = unsafe { self.table_ref(self.pml4_phys)[pml4_idx] };
+            if (pml4e & PageFlags::PRESENT.0) == 0 {
+                continue;
+            }
+            let pdpt_phys = pml4e & PTE_ADDR_MASK;
+            for pdpt_idx in 0..512 {
+                // SAFETY: `pdpt_phys` is owned exclusively by this user address space.
+                let pdpte = unsafe { self.table_ref(pdpt_phys)[pdpt_idx] };
+                if (pdpte & PageFlags::PRESENT.0) == 0 || (pdpte & PageFlags::HUGE.0) != 0 {
+                    continue;
+                }
+                let pd_phys = pdpte & PTE_ADDR_MASK;
+                for pd_idx in 0..512 {
+                    // SAFETY: `pd_phys` is owned exclusively by this user address space.
+                    let pde = unsafe { self.table_ref(pd_phys)[pd_idx] };
+                    if (pde & PageFlags::PRESENT.0) == 0 || (pde & PageFlags::HUGE.0) != 0 {
+                        continue;
+                    }
+                    let pt_phys = pde & PTE_ADDR_MASK;
+                    for pt_idx in 0..512 {
+                        // SAFETY: `pt_phys` is owned exclusively by this user address space.
+                        let pte = unsafe { self.table_ref(pt_phys)[pt_idx] };
+                        if (pte & PageFlags::PRESENT.0) != 0 {
+                            frames.free_frame(pte & PTE_ADDR_MASK);
+                        }
+                    }
+                    frames.free_frame(pt_phys);
+                }
+                frames.free_frame(pd_phys);
+            }
+            frames.free_frame(pdpt_phys);
+        }
+        frames.free_frame(self.pml4_phys);
+    }
+
     /// Translates `virt` to `(phys, raw_leaf_flags)` if mapped.
     #[must_use]
     pub fn translate(&self, virt: u64) -> Option<(u64, PageFlags)> {
@@ -547,6 +602,57 @@ pub fn kernel_pml4_phys() -> u64 {
         .lock()
         .as_ref()
         .map_or(0, KernelAddressSpace::pml4_phys)
+}
+
+/// Allocates a new isolated user PML4 sharing the kernel's higher half (`256..512`).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[must_use]
+pub fn create_user_address_space() -> Option<u64> {
+    let kernel_pml4 = kernel_pml4_phys();
+    if kernel_pml4 == 0 {
+        return None;
+    }
+    let hhdm = frame::hhdm_offset();
+    let mut frame_src = GlobalFrameSource;
+    let mut user = KernelAddressSpace::new(&mut frame_src, hhdm).ok()?;
+    // SAFETY: `kernel_pml4` is the active kernel PML4 mapped via HHDM.
+    unsafe {
+        user.clone_upper_half_from(kernel_pml4);
+    }
+    Some(user.pml4_phys())
+}
+
+/// Maps a single 4 KiB low-half user page into `user_pml4_phys` with `PageFlags::USER`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn map_user_page(
+    user_pml4_phys: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    if virt >= 0x0000_8000_0000_0000 {
+        return Err(MapError::AddressOverflow);
+    }
+    let mut aspace = KernelAddressSpace {
+        pml4_phys: user_pml4_phys,
+        hhdm_offset: frame::hhdm_offset(),
+    };
+    let mut frame_src = GlobalFrameSource;
+    aspace.map_4k(&mut frame_src, virt, phys, flags.union(PageFlags::USER))
+}
+
+/// Frees all user-half page tables and leaf frames of `user_pml4_phys` (safe no-op for kernel PML4).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn destroy_user_address_space(user_pml4_phys: u64) {
+    if user_pml4_phys == 0 || user_pml4_phys == kernel_pml4_phys() {
+        return;
+    }
+    let mut aspace = KernelAddressSpace {
+        pml4_phys: user_pml4_phys,
+        hhdm_offset: frame::hhdm_offset(),
+    };
+    let mut frame_src = GlobalFrameSource;
+    aspace.free_user_half_and_pml4(&mut frame_src);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

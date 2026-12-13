@@ -1,7 +1,8 @@
 //! Pure-Rust GPT + FAT32 EFI System Partition raw disk image generator.
 //!
 //! Produces a 36 MiB GPT disk image containing a single EFI System Partition
-//! formatted as FAT32 with `\EFI\BOOT\BOOTX64.EFI` and `\EFI\ZELD\KERNEL.ELF`.
+//! formatted as FAT32 with `\EFI\BOOT\BOOTX64.EFI`, `\EFI\ZELD\KERNEL.ELF`
+//! and `\EFI\ZELD\INIT.ELF`.
 
 use std::fs;
 use std::path::Path;
@@ -33,19 +34,22 @@ const PART_GUID: [u8; 16] = [
     0x5A, 0x45, 0x4C, 0x44, 0x45, 0x53, 0x50, 0x30, 0x80, 0x02, 0x5A, 0x45, 0x4C, 0x44, 0x00, 0x02,
 ];
 
-/// Build a GPT + FAT32 raw disk image containing `BOOTX64.EFI` and `KERNEL.ELF`
-/// and write it to `output_path`.
+/// Build a GPT + FAT32 raw disk image containing `BOOTX64.EFI`, `KERNEL.ELF`
+/// and `INIT.ELF` and write it to `output_path`.
 pub fn write_esp_disk_image(
     boot_efi_path: &Path,
     kernel_elf_path: &Path,
+    init_elf_path: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
     let boot_bytes = fs::read(boot_efi_path)
         .map_err(|err| format!("failed to read `{}`: {err}", boot_efi_path.display()))?;
     let kernel_bytes = fs::read(kernel_elf_path)
         .map_err(|err| format!("failed to read `{}`: {err}", kernel_elf_path.display()))?;
+    let init_bytes = fs::read(init_elf_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", init_elf_path.display()))?;
 
-    let image = build_esp_disk_image(&boot_bytes, &kernel_bytes)?;
+    let image = build_esp_disk_image(&boot_bytes, &kernel_bytes, &init_bytes)?;
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
@@ -55,26 +59,35 @@ pub fn write_esp_disk_image(
     Ok(())
 }
 
-/// Build an in-memory GPT + FAT32 raw disk image with `\EFI\BOOT\BOOTX64.EFI`
-/// and `\EFI\ZELD\KERNEL.ELF`.
-pub fn build_esp_disk_image(boot_efi: &[u8], kernel_elf: &[u8]) -> Result<Vec<u8>, String> {
+/// Build an in-memory GPT + FAT32 raw disk image with `\EFI\BOOT\BOOTX64.EFI`,
+/// `\EFI\ZELD\KERNEL.ELF` and `\EFI\ZELD\INIT.ELF`.
+pub fn build_esp_disk_image(
+    boot_efi: &[u8],
+    kernel_elf: &[u8],
+    init_elf: &[u8],
+) -> Result<Vec<u8>, String> {
     let boot_clusters = bytes_to_clusters(boot_efi.len());
     let kernel_clusters = bytes_to_clusters(kernel_elf.len());
+    let init_clusters = bytes_to_clusters(init_elf.len());
 
     // Clusters 2..=5 are directories (root, EFI, EFI\BOOT, EFI\ZELD).
     let boot_start_cluster = 6u32;
     let kernel_start_cluster = boot_start_cluster
         .checked_add(boot_clusters)
         .ok_or_else(|| "cluster count overflow".to_owned())?;
-    let next_free_cluster = kernel_start_cluster
+    let init_start_cluster = kernel_start_cluster
         .checked_add(kernel_clusters)
+        .ok_or_else(|| "cluster count overflow".to_owned())?;
+    let next_free_cluster = init_start_cluster
+        .checked_add(init_clusters)
         .ok_or_else(|| "cluster count overflow".to_owned())?;
 
     if next_free_cluster >= DATA_CLUSTERS + 2 {
         return Err(format!(
-            "ESP payloads ({} + {} bytes) exceed 36 MiB image capacity",
+            "ESP payloads ({} + {} + {} bytes) exceed 36 MiB image capacity",
             boot_efi.len(),
-            kernel_elf.len()
+            kernel_elf.len(),
+            init_elf.len()
         ));
     }
 
@@ -90,6 +103,9 @@ pub fn build_esp_disk_image(boot_efi: &[u8], kernel_elf: &[u8]) -> Result<Vec<u8
         kernel_elf,
         kernel_start_cluster,
         kernel_clusters,
+        init_elf,
+        init_start_cluster,
+        init_clusters,
         next_free_cluster,
     );
 
@@ -195,6 +211,9 @@ fn write_fat32(
     kernel_elf: &[u8],
     kernel_start_cluster: u32,
     kernel_clusters: u32,
+    init_elf: &[u8],
+    init_start_cluster: u32,
+    init_clusters: u32,
     next_free_cluster: u32,
 ) {
     // BPB (Boot Sector) at partition sector 0 and backup at sector 6.
@@ -253,6 +272,7 @@ fn write_fat32(
     set_fat_entry(&mut fat, 5, EOC); // \EFI\ZELD
     write_fat_chain(&mut fat, boot_start_cluster, boot_clusters);
     write_fat_chain(&mut fat, kernel_start_cluster, kernel_clusters);
+    write_fat_chain(&mut fat, init_start_cluster, init_clusters);
 
     let fat1_off = (PART_START_LBA + RESERVED_SECTORS as u64) as usize * SECTOR_SIZE;
     let fat2_off =
@@ -312,11 +332,24 @@ fn write_fat32(
             file_clus,
             kernel_elf.len() as u32,
         );
+        let init_clus = if init_clusters > 0 {
+            init_start_cluster
+        } else {
+            0
+        };
+        write_dir_entry(
+            &mut zeld_dir[96..128],
+            *b"INIT    ELF",
+            0x20,
+            init_clus,
+            init_elf.len() as u32,
+        );
     }
 
     // Write file payloads into contiguous cluster ranges.
     write_file_clusters(img, boot_start_cluster, boot_efi);
     write_file_clusters(img, kernel_start_cluster, kernel_elf);
+    write_file_clusters(img, init_start_cluster, init_elf);
 }
 
 fn data_start_lba() -> u64 {
@@ -404,8 +437,10 @@ mod tests {
     fn generates_valid_gpt_and_fat32_esp_image() {
         let boot_payload: Vec<u8> = (0..1300).map(|i| (i % 251) as u8).collect();
         let kernel_payload: Vec<u8> = (0..2600).map(|i| ((i * 7) % 251) as u8).collect();
+        let init_payload: Vec<u8> = (0..900).map(|i| ((i * 13 + 5) % 251) as u8).collect();
 
-        let img = build_esp_disk_image(&boot_payload, &kernel_payload).expect("image build");
+        let img = build_esp_disk_image(&boot_payload, &kernel_payload, &init_payload)
+            .expect("image build");
         assert_eq!(img.len(), TOTAL_SECTORS as usize * SECTOR_SIZE);
 
         // Protective MBR.
@@ -463,5 +498,13 @@ mod tests {
             read_cluster_chain(&img, kernel_clus, kernel_size),
             kernel_payload
         );
+
+        let init_entry = &img[zeld_dir_off + 96..zeld_dir_off + 128];
+        assert_eq!(&init_entry[0..11], b"INIT    ELF");
+        let init_clus =
+            ((read_u16(init_entry, 20) as u32) << 16) | (read_u16(init_entry, 26) as u32);
+        let init_size = read_u32(init_entry, 28) as usize;
+        assert_eq!(init_size, init_payload.len());
+        assert_eq!(read_cluster_chain(&img, init_clus, init_size), init_payload);
     }
 }

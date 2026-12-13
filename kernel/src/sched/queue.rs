@@ -18,14 +18,18 @@ pub enum ThreadState {
     Exited,
 }
 
-/// Control block for a single kernel thread.
+/// Control block for a scheduled kernel thread or Ring 3 user process.
 #[derive(Debug)]
 pub struct Thread {
     pub id: ThreadId,
+    pub pid: u64,
     pub name: &'static str,
     pub state: ThreadState,
     pub is_idle: bool,
+    pub is_user: bool,
     pub saved_rsp: u64,
+    pub kernel_stack_top: u64,
+    pub cr3_phys: u64,
     pub stack_phys: u64,
     pub stack_pages: usize,
     pub ticks_run: u64,
@@ -37,10 +41,14 @@ impl Thread {
     pub const fn new_idle(id: ThreadId) -> Self {
         Self {
             id,
+            pid: 0,
             name: "idle",
             state: ThreadState::Running,
             is_idle: true,
+            is_user: false,
             saved_rsp: 0,
+            kernel_stack_top: 0,
+            cr3_phys: 0,
             stack_phys: 0,
             stack_pages: 0,
             ticks_run: 0,
@@ -58,15 +66,58 @@ impl Thread {
     ) -> Self {
         Self {
             id,
+            pid: 0,
             name,
             state: ThreadState::Ready,
             is_idle: false,
+            is_user: false,
             saved_rsp,
+            kernel_stack_top: 0,
+            cr3_phys: 0,
             stack_phys,
             stack_pages,
             ticks_run: 0,
         }
     }
+
+    /// Creates a newly spawned Ring 3 user process thread with isolated `cr3_phys`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_user(
+        id: ThreadId,
+        pid: u64,
+        name: &'static str,
+        saved_rsp: u64,
+        kernel_stack_top: u64,
+        cr3_phys: u64,
+        stack_phys: u64,
+        stack_pages: usize,
+    ) -> Self {
+        Self {
+            id,
+            pid,
+            name,
+            state: ThreadState::Ready,
+            is_idle: false,
+            is_user: true,
+            saved_rsp,
+            kernel_stack_top,
+            cr3_phys,
+            stack_phys,
+            stack_pages,
+            ticks_run: 0,
+        }
+    }
+}
+
+/// Execution target metadata returned on context switches (`id`, `rsp`, `cr3_phys`, `kernel_stack_top`, `pid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchTarget {
+    pub id: ThreadId,
+    pub rsp: u64,
+    pub cr3_phys: u64,
+    pub kernel_stack_top: u64,
+    pub pid: u64,
 }
 
 /// Per-CPU FIFO round-robin run queue with dedicated idle fallback, blocking, and deferred retirement.
@@ -139,6 +190,12 @@ impl CpuRunQueue {
         self.current.as_ref().map(|t| t.id)
     }
 
+    /// Returns the PID of the currently running thread (`0` if kernel/idle).
+    #[must_use]
+    pub fn current_pid(&self) -> u64 {
+        self.current.as_ref().map_or(0, |t| t.pid)
+    }
+
     /// Returns the number of ready threads waiting in this CPU's queue.
     #[must_use]
     pub fn ready_len(&self) -> usize {
@@ -156,11 +213,8 @@ impl CpuRunQueue {
         core::mem::take(&mut self.retired)
     }
 
-    /// Performs one round-robin preemption step using the interrupted `current_rsp`,
-    /// returning `(next_thread_id, next_rsp_to_restore)`.
-    ///
-    /// Returns `None` if this CPU's run queue has not been initialized yet.
-    pub fn schedule_step(&mut self, current_rsp: u64) -> Option<(ThreadId, u64)> {
+    /// Performs one round-robin preemption step returning full [`SwitchTarget`] metadata.
+    pub fn schedule_step_target(&mut self, current_rsp: u64) -> Option<SwitchTarget> {
         let mut curr = self.current.take()?;
         curr.saved_rsp = current_rsp;
 
@@ -196,9 +250,15 @@ impl CpuRunQueue {
                 } else {
                     curr.state = ThreadState::Running;
                     curr.ticks_run = curr.ticks_run.saturating_add(1);
-                    let id = curr.id;
+                    let target = SwitchTarget {
+                        id: curr.id,
+                        rsp: current_rsp,
+                        cr3_phys: curr.cr3_phys,
+                        kernel_stack_top: curr.kernel_stack_top,
+                        pid: curr.pid,
+                    };
                     self.current = Some(curr);
-                    return Some((id, current_rsp));
+                    return Some(target);
                 }
             }
         };
@@ -206,10 +266,24 @@ impl CpuRunQueue {
         let mut next = next;
         next.state = ThreadState::Running;
         next.ticks_run = next.ticks_run.saturating_add(1);
-        let next_id = next.id;
-        let next_rsp = next.saved_rsp;
+        let target = SwitchTarget {
+            id: next.id,
+            rsp: next.saved_rsp,
+            cr3_phys: next.cr3_phys,
+            kernel_stack_top: next.kernel_stack_top,
+            pid: next.pid,
+        };
         self.current = Some(next);
-        Some((next_id, next_rsp))
+        Some(target)
+    }
+
+    /// Performs one round-robin preemption step using the interrupted `current_rsp`,
+    /// returning `(next_thread_id, next_rsp_to_restore)`.
+    ///
+    /// Returns `None` if this CPU's run queue has not been initialized yet.
+    pub fn schedule_step(&mut self, current_rsp: u64) -> Option<(ThreadId, u64)> {
+        self.schedule_step_target(current_rsp)
+            .map(|t| (t.id, t.rsp))
     }
 }
 

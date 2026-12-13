@@ -74,7 +74,7 @@ pub enum AcpiError {
     InvalidRsdpSignature,
     InvalidChecksum,
     MissingRootTable,
-    MadtNotFound,
+    TableNotFound,
     MalformedTable,
 }
 
@@ -109,6 +109,16 @@ pub fn parse_madt_from_rsdp<R: PhysMemReader>(
     reader: &R,
     rsdp_phys: u64,
 ) -> Result<MadtInfo, AcpiError> {
+    let bytes = find_acpi_table(reader, rsdp_phys, MADT_SIGNATURE)?;
+    parse_madt_table(&bytes)
+}
+
+/// Locates the ACPI root table and returns the validated bytes of `signature` (`e.g. b"FACP"`).
+pub fn find_acpi_table<R: PhysMemReader>(
+    reader: &R,
+    rsdp_phys: u64,
+    signature: &[u8; 4],
+) -> Result<Vec<u8>, AcpiError> {
     if rsdp_phys == 0 {
         return Err(AcpiError::MissingRsdp);
     }
@@ -171,13 +181,12 @@ pub fn parse_madt_from_rsdp<R: PhysMemReader>(
         let hdr = reader
             .read_bytes(table_phys, SDT_HEADER_LEN)
             .ok_or(AcpiError::MalformedTable)?;
-        if &hdr[0..4] == MADT_SIGNATURE {
-            let madt_bytes = read_validated_sdt(reader, table_phys)?;
-            return parse_madt_table(&madt_bytes);
+        if &hdr[0..4] == signature {
+            return read_validated_sdt(reader, table_phys);
         }
     }
 
-    Err(AcpiError::MadtNotFound)
+    Err(AcpiError::TableNotFound)
 }
 
 fn read_validated_sdt<R: PhysMemReader>(reader: &R, phys: u64) -> Result<Vec<u8>, AcpiError> {
@@ -477,7 +486,7 @@ mod tests {
         pages.insert(0x3000_0000, hpet);
         assert_eq!(
             parse_madt_from_rsdp(&MockAcpiMem { pages }, 0x000E_0000).err(),
-            Some(AcpiError::MadtNotFound)
+            Some(AcpiError::TableNotFound)
         );
 
         // Corrupted MADT checksum.

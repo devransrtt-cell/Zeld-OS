@@ -147,6 +147,63 @@ fn run_step(root: &Path, program: &OsString, args: &[&str], label: &str) -> Resu
     Ok(())
 }
 
+fn build_userland_init(root: &Path, release: bool) -> Result<PathBuf, String> {
+    let cargo = cargo_bin();
+    let manifest = root.join("userland").join("init").join("Cargo.toml");
+    let linker = root.join("userland").join("init").join("linker.ld");
+    let target_dir = root.join("target").join("userland");
+    if !manifest.is_file() {
+        return Err(format!(
+            "userland crate manifest not found at `{}`",
+            manifest.display()
+        ));
+    }
+
+    let mut command = Command::new(&cargo);
+    command
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target")
+        .arg(KERNEL_TARGET)
+        .arg("--target-dir")
+        .arg(&target_dir);
+    if release {
+        command.arg("--release");
+    }
+    command.env(
+        "RUSTFLAGS",
+        format!(
+            "-C relocation-model=static -C panic=abort -C link-arg=-T{}",
+            linker.display()
+        ),
+    );
+    command.current_dir(root);
+
+    println!("[xtask] Building zeld-user-init static ELF (x86_64-unknown-none)");
+    let status = command
+        .status()
+        .map_err(|err| format!("failed to launch `{}`: {err}", cargo.to_string_lossy()))?;
+    if !status.success() {
+        return Err(format!(
+            "Building zeld-user-init failed with exit status {status}"
+        ));
+    }
+
+    let profile_dir = if release { "release" } else { "debug" };
+    let binary = target_dir
+        .join(KERNEL_TARGET)
+        .join(profile_dir)
+        .join("zeld-user-init");
+    if !binary.is_file() {
+        return Err(format!(
+            "expected userland ELF not found at `{}`",
+            binary.display()
+        ));
+    }
+    Ok(binary)
+}
+
 fn cmd_build(root: &Path, release: bool) -> Result<PathBuf, String> {
     let cargo = cargo_bin();
     let profile_dir = if release { "release" } else { "debug" };
@@ -170,6 +227,7 @@ fn cmd_build(root: &Path, release: bool) -> Result<PathBuf, String> {
         &kernel_args,
         "Building zeld-kernel (x86_64-unknown-none)",
     )?;
+    let init_src = build_userland_init(root, release)?;
 
     let efi_src = root
         .join("target")
@@ -223,6 +281,17 @@ fn cmd_build(root: &Path, release: bool) -> Result<PathBuf, String> {
     })?;
     verify_kernel_elf_header(&kernel_dst)?;
     println!("[xtask] Staged {}", kernel_dst.display());
+
+    let init_dst = zeld_dir.join("INIT.ELF");
+    fs::copy(&init_src, &init_dst).map_err(|err| {
+        format!(
+            "failed to copy `{}` to `{}`: {err}",
+            init_src.display(),
+            init_dst.display()
+        )
+    })?;
+    verify_kernel_elf_header(&init_dst)?;
+    println!("[xtask] Staged {}", init_dst.display());
 
     Ok(esp_root)
 }
@@ -538,6 +607,7 @@ fn prepare_vbox_vm(
 
     let boot_efi = esp_root.join("EFI").join("BOOT").join("BOOTX64.EFI");
     let kernel_elf = esp_root.join("EFI").join("ZELD").join("KERNEL.ELF");
+    let init_elf = esp_root.join("EFI").join("ZELD").join("INIT.ELF");
     let img_path = root.join("target").join("zeld.img");
     let vdi_path = root.join("target").join("zeld.vdi");
 
@@ -545,7 +615,7 @@ fn prepare_vbox_vm(
         "[xtask] Building GPT + FAT32 ESP image ({})",
         img_path.display()
     );
-    image::write_esp_disk_image(&boot_efi, &kernel_elf, &img_path)?;
+    image::write_esp_disk_image(&boot_efi, &kernel_elf, &init_elf, &img_path)?;
 
     cleanup_vbox_vm(&vbox, vm_name, &vdi_path);
     let _ = fs::remove_file(serial_log);
@@ -868,6 +938,7 @@ fn write_bochs_config(
          vgaromimage: file=\"{vgabios}\"\n\
          ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14\n\
          ata0-master: type=disk, mode=flat, path=\"{img}\", cylinders=0\n\
+         ne2k: ioaddr=0x300, irq=3, mac=52:54:00:12:34:56, ethmod=slirp, ethdev=\"{root}\", script=\"\"\n\
          boot: disk\n\
          com1: enabled=1, mode=file, dev=\"{serial}\"\n\
          {mouse_line}\
@@ -882,6 +953,7 @@ fn write_bochs_config(
         img = to_bochs_path(img_path),
         serial = to_bochs_path(serial_log),
         log = to_bochs_path(bochs_log),
+        root = to_bochs_path(img_path.parent().unwrap_or(Path::new("."))),
     );
 
     fs::write(cfg_path, cfg)
@@ -935,13 +1007,14 @@ fn prepare_bochs_env(
 
     let boot_efi = esp_root.join("EFI").join("BOOT").join("BOOTX64.EFI");
     let kernel_elf = esp_root.join("EFI").join("ZELD").join("KERNEL.ELF");
+    let init_elf = esp_root.join("EFI").join("ZELD").join("INIT.ELF");
     let img_path = root.join("target").join("zeld.img");
 
     println!(
         "[xtask] Building GPT + FAT32 ESP image ({})",
         img_path.display()
     );
-    image::write_esp_disk_image(&boot_efi, &kernel_elf, &img_path)?;
+    image::write_esp_disk_image(&boot_efi, &kernel_elf, &init_elf, &img_path)?;
 
     let serial_log = root.join("target").join(format!("{tag}-serial.log"));
     let bochs_log = root.join("target").join(format!("{tag}.log"));
@@ -997,6 +1070,36 @@ fn cmd_bochs_run(root: &Path, release: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_boot_stage_markers(captured: &str) -> Result<(), String> {
+    for marker in [
+        "ZELD_STAGE3_OK",
+        "ZELD_STAGE4_PCI_OK",
+        "ZELD_STAGE4_DISK_OK",
+        "ZELD_STAGE4_PING_OK",
+        "ZELD_STAGE5_FAT32_OK",
+        "ZELD_STAGE5_VFS_OK",
+        "ZELD_STAGE6_ELF_OK",
+        "ZELD_STAGE6_USER_OK",
+        "ZELD_STAGE6_EXEC_OK",
+        "DOSYA_GEZGINI_OK",
+        "ZELD_STAGE7_COMPOSITOR_OK",
+        "ZELD_STAGE9_PE_OK",
+        "ZELD_STAGE9_LOADER_OK",
+        "ZELD_STAGE9_WINABI_OK",
+        "ZELD_STAGE8_INSTALLER_OK",
+        "ZELD_STAGE8_WRITE_OK",
+        "ZELD_PS2_OK",
+        "ZELD_DESKTOP_OK",
+    ] {
+        if !captured.contains(marker) {
+            return Err(format!(
+                "boot reached `ZELD_KERNEL_OK` but stage marker `{marker}` was missing.\n--- serial ---\n{captured}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_bochs_test(root: &Path, release: bool) -> Result<(), String> {
     let (bochs, bochs_dir, cfg_path, serial_log, bochs_log, cpus) =
         prepare_bochs_env(root, release, "bochs-test", true)?;
@@ -1042,6 +1145,7 @@ fn cmd_bochs_test(root: &Path, release: bool) -> Result<(), String> {
             if matcher.push(chunk) {
                 let _ = child.kill();
                 let _ = child.wait();
+                validate_boot_stage_markers(&captured)?;
                 println!("[xtask] bochs-test PASSED: observed `{expected_marker}` on COM1");
                 println!("--- COM1 serial ---\n{captured}");
                 return Ok(());
@@ -1055,6 +1159,7 @@ fn cmd_bochs_test(root: &Path, release: bool) -> Result<(), String> {
                 let chunk = &bytes[read_offset..];
                 captured.push_str(&String::from_utf8_lossy(chunk));
                 if matcher.push(chunk) {
+                    validate_boot_stage_markers(&captured)?;
                     println!("[xtask] bochs-test PASSED: observed `{expected_marker}` on COM1");
                     println!("--- COM1 serial ---\n{captured}");
                     return Ok(());

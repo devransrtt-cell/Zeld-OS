@@ -1,0 +1,324 @@
+//! ELF64 parser and the Stage 6 ELF gate.
+//!
+//! Groundwork for the Linux ABI stage: parse real ELF64 executables, validate
+//! program headers, and prove the on-disk kernel ELF has a sane loadable image
+//! (entry point inside an executable PT_LOAD segment).
+
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::fs::fat32;
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 0x1;
+const PF_W: u32 = 0x2;
+const EHDR_SIZE: usize = 64;
+const PHDR_SIZE: usize = 56;
+const MAX_PHDRS: u16 = 64;
+
+/// ELF parsing error taxonomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfError {
+    Io,
+    TooSmall,
+    BadMagic,
+    BadClass,
+    BadEndian,
+    BadType,
+    BadMachine,
+    BadHeader,
+    BadSegment,
+    BadEntry,
+    TooManySegments,
+}
+
+/// One PT_LOAD program header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadSegment {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub filesz: u64,
+    pub offset: u64,
+    pub flags: u32,
+}
+
+impl LoadSegment {
+    #[must_use]
+    pub fn executable(&self) -> bool {
+        self.flags & PF_X != 0
+    }
+
+    #[must_use]
+    pub fn writable(&self) -> bool {
+        self.flags & PF_W != 0
+    }
+
+    #[must_use]
+    pub fn contains(&self, addr: u64) -> bool {
+        addr >= self.vaddr && addr < self.vaddr.saturating_add(self.memsz)
+    }
+}
+
+/// Parsed ELF64 image summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfImage {
+    pub entry: u64,
+    pub segments: Vec<LoadSegment>,
+}
+
+impl ElfImage {
+    #[must_use]
+    pub fn total_memsz(&self) -> u64 {
+        self.segments.iter().map(|segment| segment.memsz).sum()
+    }
+
+    #[must_use]
+    pub fn executable_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .filter(|segment| segment.executable())
+            .map(|segment| segment.memsz)
+            .sum()
+    }
+
+    #[must_use]
+    pub fn writable_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .filter(|segment| segment.writable())
+            .map(|segment| segment.memsz)
+            .sum()
+    }
+
+    #[must_use]
+    pub fn entry_in_executable(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.executable() && segment.contains(self.entry))
+    }
+}
+
+fn u16_at(bytes: &[u8], off: usize) -> Result<u16, ElfError> {
+    let raw = bytes.get(off..off + 2).ok_or(ElfError::BadHeader)?;
+    Ok(u16::from_le_bytes([raw[0], raw[1]]))
+}
+
+fn u32_at(bytes: &[u8], off: usize) -> Result<u32, ElfError> {
+    let raw = bytes.get(off..off + 4).ok_or(ElfError::BadHeader)?;
+    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+fn u64_at(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
+    let raw = bytes.get(off..off + 8).ok_or(ElfError::BadHeader)?;
+    Ok(u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]))
+}
+
+/// Parses an ELF64 x86_64 executable and returns its loadable segments.
+pub fn parse_elf64(bytes: &[u8]) -> Result<ElfImage, ElfError> {
+    if bytes.len() < EHDR_SIZE {
+        return Err(ElfError::TooSmall);
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(ElfError::BadMagic);
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(ElfError::BadClass);
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(ElfError::BadEndian);
+    }
+    let e_type = u16_at(bytes, 16)?;
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(ElfError::BadType);
+    }
+    if u16_at(bytes, 18)? != EM_X86_64 {
+        return Err(ElfError::BadMachine);
+    }
+    let entry = u64_at(bytes, 24)?;
+    let phoff = u64_at(bytes, 32)?;
+    let phentsize = u16_at(bytes, 54)?;
+    let phnum = u16_at(bytes, 56)?;
+    if phentsize as usize != PHDR_SIZE || phnum == 0 {
+        return Err(ElfError::BadHeader);
+    }
+    if phnum > MAX_PHDRS {
+        return Err(ElfError::TooManySegments);
+    }
+
+    let table_end = phoff
+        .checked_add(u64::from(phnum) * PHDR_SIZE as u64)
+        .ok_or(ElfError::BadHeader)?;
+    if table_end > bytes.len() as u64 {
+        return Err(ElfError::BadHeader);
+    }
+
+    let mut segments = Vec::new();
+    for index in 0..phnum {
+        let base = (phoff as usize) + usize::from(index) * PHDR_SIZE;
+        let header = &bytes[base..base + PHDR_SIZE];
+        if u32_at(header, 0)? != PT_LOAD {
+            continue;
+        }
+        let offset = u64_at(header, 8)?;
+        let vaddr = u64_at(header, 16)?;
+        let filesz = u64_at(header, 32)?;
+        let memsz = u64_at(header, 40)?;
+        let flags = u32_at(header, 4)?;
+        if filesz > memsz
+            || offset
+                .checked_add(filesz)
+                .is_none_or(|end| end > bytes.len() as u64)
+            || vaddr.checked_add(memsz).is_none()
+            || vaddr == 0
+        {
+            return Err(ElfError::BadSegment);
+        }
+        segments.push(LoadSegment {
+            vaddr,
+            memsz,
+            filesz,
+            offset,
+            flags,
+        });
+    }
+    if segments.is_empty() {
+        return Err(ElfError::BadSegment);
+    }
+
+    let image = ElfImage { entry, segments };
+    if !image.entry_in_executable() {
+        return Err(ElfError::BadEntry);
+    }
+    Ok(image)
+}
+
+/// Stage 6 ELF gate result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfGateReport {
+    pub segments: u32,
+    pub entry: u64,
+    pub total_memsz: u64,
+    pub executable_bytes: u64,
+    pub writable_bytes: u64,
+}
+
+/// Parses the real `\EFI\ZELD\KERNEL.ELF` image from the FAT32 ESP.
+pub fn run_stage6_elf_gate() -> Result<ElfGateReport, ElfError> {
+    let part = fat32::find_esp_partition().map_err(|_| ElfError::Io)?;
+    let volume = fat32::mount(part).map_err(|_| ElfError::Io)?;
+    let entry =
+        fat32::resolve_path(&volume, &["EFI", "ZELD", "KERNEL.ELF"]).map_err(|_| ElfError::Io)?;
+    let mut data = vec![0u8; entry.size as usize];
+    let read = volume
+        .read_file(entry, &mut data)
+        .map_err(|_| ElfError::Io)?;
+    data.truncate(read);
+
+    let image = parse_elf64(&data)?;
+    Ok(ElfGateReport {
+        segments: image.segments.len() as u32,
+        entry: image.entry,
+        total_memsz: image.total_memsz(),
+        executable_bytes: image.executable_bytes(),
+        writable_bytes: image.writable_bytes(),
+    })
+}
+
+impl ElfGateReport {
+    /// Formats the one-line COM1 gate marker.
+    #[must_use]
+    pub fn serial_marker(&self) -> alloc::string::String {
+        alloc::format!(
+            "ZELD_STAGE6_ELF_OK segments={} entry=0x{:x} memsz={} exec={} writable={}",
+            self.segments,
+            self.entry,
+            self.total_memsz,
+            self.executable_bytes,
+            self.writable_bytes
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_elf() -> Vec<u8> {
+        let mut bytes = vec![0u8; EHDR_SIZE + PHDR_SIZE * 2];
+        bytes[0..4].copy_from_slice(&ELF_MAGIC);
+        bytes[4] = ELFCLASS64;
+        bytes[5] = ELFDATA2LSB;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        bytes[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        bytes[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+        let first = EHDR_SIZE;
+        bytes[first..first + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        bytes[first + 4..first + 8].copy_from_slice(&(PF_X | 0x4).to_le_bytes());
+        bytes[first + 8..first + 16].copy_from_slice(&0u64.to_le_bytes());
+        bytes[first + 16..first + 24].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        bytes[first + 32..first + 40].copy_from_slice(&128u64.to_le_bytes());
+        bytes[first + 40..first + 48].copy_from_slice(&256u64.to_le_bytes());
+
+        let second = EHDR_SIZE + PHDR_SIZE;
+        bytes[second..second + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        bytes[second + 4..second + 8].copy_from_slice(&(PF_W | 0x4).to_le_bytes());
+        bytes[second + 8..second + 16].copy_from_slice(&64u64.to_le_bytes());
+        bytes[second + 16..second + 24].copy_from_slice(&0x21_0000u64.to_le_bytes());
+        bytes[second + 32..second + 40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[second + 40..second + 48].copy_from_slice(&512u64.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_valid_elf64_and_segment_stats() {
+        let image = parse_elf64(&sample_elf()).unwrap();
+        assert_eq!(image.entry, 0x20_0000);
+        assert_eq!(image.segments.len(), 2);
+        assert_eq!(image.total_memsz(), 256 + 512);
+        assert_eq!(image.executable_bytes(), 256);
+        assert_eq!(image.writable_bytes(), 512);
+        assert!(image.entry_in_executable());
+    }
+
+    #[test]
+    fn rejects_bad_magic_class_machine_and_entry() {
+        let mut elf = sample_elf();
+        elf[0] = 0;
+        assert_eq!(parse_elf64(&elf).unwrap_err(), ElfError::BadMagic);
+
+        let mut elf = sample_elf();
+        elf[4] = 1;
+        assert_eq!(parse_elf64(&elf).unwrap_err(), ElfError::BadClass);
+
+        let mut elf = sample_elf();
+        elf[18..20].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(parse_elf64(&elf).unwrap_err(), ElfError::BadMachine);
+
+        let mut elf = sample_elf();
+        elf[24..32].copy_from_slice(&0x99_0000u64.to_le_bytes());
+        assert_eq!(parse_elf64(&elf).unwrap_err(), ElfError::BadEntry);
+    }
+
+    #[test]
+    fn rejects_truncated_program_header_table() {
+        let mut elf = sample_elf();
+        elf[56..58].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(parse_elf64(&elf).unwrap_err(), ElfError::BadHeader);
+        assert_eq!(parse_elf64(&elf[..32]).unwrap_err(), ElfError::TooSmall);
+    }
+}

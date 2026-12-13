@@ -12,6 +12,8 @@ pub const IDT_ENTRIES: usize = 256;
 pub const GATE_INTERRUPT: u8 = 0x8E;
 /// IDT gate type: 64-bit Trap Gate (leaves `IF` unchanged).
 pub const GATE_TRAP: u8 = 0x8F;
+/// IDT gate type: 64-bit User Interrupt Gate (`DPL = 3`, callable from Ring 3 via `int 0x80`).
+pub const GATE_USER_INTERRUPT: u8 = 0xEE;
 
 /// Saved CPU register state and hardware interrupt frame passed to [`trap_dispatch`].
 #[derive(Debug, Clone, Copy)]
@@ -212,6 +214,9 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) -> u64 {
             frame.rsp,
             cr2
         );
+        if (frame.cs & 3) == 3 {
+            return crate::sched::exit_user_from_trap(frame);
+        }
         crate::arch::cpu::halt_forever();
     }
 
@@ -363,7 +368,13 @@ mod native {
                 for (lo, &handler) in row.iter().enumerate() {
                     let vec = (hi << 4) | lo;
                     let ist = if vec == 8 { DOUBLE_FAULT_IST_INDEX } else { 0 };
-                    let attr = if vec == 3 { GATE_TRAP } else { GATE_INTERRUPT };
+                    let attr = if vec == 3 {
+                        GATE_TRAP
+                    } else if vec == usize::from(zeld_ipc::SYSCALL_INT_VECTOR) {
+                        GATE_USER_INTERRUPT
+                    } else {
+                        GATE_INTERRUPT
+                    };
                     idt.set_gate(vec as u8, handler as usize as u64, ist, attr);
                 }
             }

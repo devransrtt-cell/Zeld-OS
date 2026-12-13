@@ -259,6 +259,7 @@ mod native {
         if percpu_addr != 0 {
             // SAFETY: `percpu_addr` points to a `'static` `PerCpuData` boxed by BSP for this AP.
             let percpu = unsafe { &*(percpu_addr as *const PerCpuData) };
+            percpu.set_tss_rsp0_ptr(gdt.rsp0_ptr());
             // SAFETY: `percpu` is unique for `idx` and remains `'static`.
             unsafe {
                 percpu::install_on_current_cpu(percpu);
