@@ -17,17 +17,23 @@ pub const PS2_MOUSE_VECTOR: u8 = 44;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
     Char(char),
+    /// Ctrl + character chord (e.g. `Ctrl('t')`, `Ctrl('\t')`).
+    Ctrl(char),
     Enter,
     Backspace,
     Escape,
     Tab,
 }
 
-/// Decoded relative pointer movement and button state from a 3-byte PS/2 mouse packet.
+/// Decoded relative pointer movement and button state from a PS/2 mouse packet.
+///
+/// `wheel` is the IntelliMouse Z delta (positive = away from the user). It is
+/// zero for plain 3-byte mice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseEvent {
     pub dx: i16,
     pub dy: i16,
+    pub wheel: i8,
     pub left: bool,
     pub right: bool,
     pub middle: bool,
@@ -44,6 +50,7 @@ pub enum InputEvent {
 #[derive(Debug, Default)]
 pub struct ScancodeDecoder {
     shift: bool,
+    ctrl: bool,
     extended: bool,
 }
 
@@ -52,6 +59,7 @@ impl ScancodeDecoder {
     pub const fn new() -> Self {
         Self {
             shift: false,
+            ctrl: false,
             extended: false,
         }
     }
@@ -87,6 +95,11 @@ impl ScancodeDecoder {
             self.shift = !is_release;
             return None;
         }
+        // Left Ctrl (0x1D) or Right Ctrl (0xE0 0x1D handled above).
+        if code == 0x1D {
+            self.ctrl = !is_release;
+            return None;
+        }
 
         if is_release {
             return None;
@@ -95,9 +108,19 @@ impl ScancodeDecoder {
         match code {
             0x01 => Some(KeyEvent::Escape),
             0x0E => Some(KeyEvent::Backspace),
-            0x0F => Some(KeyEvent::Tab),
+            0x0F => Some(if self.ctrl {
+                KeyEvent::Ctrl('\t')
+            } else {
+                KeyEvent::Tab
+            }),
             0x1C => Some(KeyEvent::Enter),
-            _ => map_set1_char(code, self.shift).map(KeyEvent::Char),
+            _ => map_set1_char(code, self.shift).map(|ch| {
+                if self.ctrl {
+                    KeyEvent::Ctrl(ch.to_ascii_lowercase())
+                } else {
+                    KeyEvent::Char(ch)
+                }
+            }),
         }
     }
 }
@@ -204,24 +227,35 @@ const fn map_set1_char(code: u8, shift: bool) -> Option<char> {
     Some(ch)
 }
 
-/// Stateful 3-byte PS/2 mouse packet decoder with byte-0 sync bit validation.
+/// Stateful PS/2 mouse packet decoder with byte-0 sync-bit validation.
+///
+/// Plain mice send 3-byte packets; IntelliMouse-compatible devices send a
+/// fourth byte carrying the Z (wheel) delta.
 #[derive(Debug, Default)]
 pub struct MousePacketDecoder {
-    buf: [u8; 3],
+    buf: [u8; 4],
     idx: usize,
+    packet_len: usize,
 }
 
 impl MousePacketDecoder {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            buf: [0; 3],
+            buf: [0; 4],
             idx: 0,
+            packet_len: 3,
         }
     }
 
+    /// Selects 3-byte or 4-byte (IntelliMouse) packet decoding.
+    pub fn set_wheel_mode(&mut self, enabled: bool) {
+        self.packet_len = if enabled { 4 } else { 3 };
+        self.idx = 0;
+    }
+
     /// Feeds one raw byte from the auxiliary PS/2 channel and emits a [`MouseEvent`]
-    /// once 3 synchronized bytes have arrived.
+    /// once a full synchronized packet has arrived.
     pub fn push_byte(&mut self, byte: u8) -> Option<MouseEvent> {
         if self.idx == 0 {
             // Byte 0 always has bit 3 set; discard desynchronized bytes (such as 0xFA ACK).
@@ -235,7 +269,7 @@ impl MousePacketDecoder {
 
         self.buf[self.idx] = byte;
         self.idx += 1;
-        if self.idx < 3 {
+        if self.idx < self.packet_len {
             return None;
         }
         self.idx = 0;
@@ -248,9 +282,17 @@ impl MousePacketDecoder {
 
         let dx = i16::from(self.buf[1] as i8);
         let raw_dy = i16::from(self.buf[2] as i8);
+        // IntelliMouse Z is a signed 4-bit value in the low nibble.
+        let wheel = if self.packet_len == 4 {
+            let z = self.buf[3] & 0x0F;
+            if z >= 8 { z as i8 - 16 } else { z as i8 }
+        } else {
+            0
+        };
         Some(MouseEvent {
             dx,
             dy: -raw_dy,
+            wheel,
             left: (flags & 0x01) != 0,
             right: (flags & 0x02) != 0,
             middle: (flags & 0x04) != 0,
@@ -339,7 +381,7 @@ mod native {
     /// Initializes the 8042 PS/2 keyboard and mouse controller and routes IRQ1/IRQ12 via I/O APIC.
     pub fn init(madt: &MadtInfo, bsp_apic_id: u32) {
         {
-            let _guard = PS2_STATE.lock();
+            let mut _guard = PS2_STATE.lock();
             drain_output();
 
             // Enable auxiliary (mouse) port.
@@ -353,11 +395,25 @@ mod native {
             write_cmd(0x60);
             write_data(config);
 
-            // Reset mouse to defaults and enable data reporting.
-            send_mouse_cmd(0xF6);
-            let _ = read_data_timeout();
-            send_mouse_cmd(0xF4);
-            let _ = read_data_timeout();
+            // Reset mouse to defaults, then tune for a high-resolution desktop:
+            // 1:1 scaling, 8 counts/mm, 200 Hz sampling.
+            mouse_cmd(0xF6);
+            mouse_cmd(0xE6);
+            mouse_cmd_arg(0xE8, 0x03);
+            mouse_cmd_arg(0xF3, 200);
+
+            // Enable the IntelliMouse wheel extension (magic sample-rate
+            // sequence: 200, 100, 80) and detect the reported device ID.
+            mouse_cmd_arg(0xF3, 200);
+            mouse_cmd_arg(0xF3, 100);
+            mouse_cmd_arg(0xF3, 80);
+            mouse_cmd(0xF2);
+            let device_id = read_data_timeout().unwrap_or(0);
+            _guard
+                .mouse
+                .set_wheel_mode(device_id == 3 || device_id == 4);
+            mouse_cmd_arg(0xF3, 200);
+            mouse_cmd(0xF4);
 
             // Enable keyboard scanning.
             write_data(0xF4);
@@ -469,9 +525,19 @@ mod native {
         unsafe { outb(PORT_DATA, data) };
     }
 
-    fn send_mouse_cmd(cmd: u8) {
+    fn mouse_cmd(cmd: u8) {
         write_cmd(0xD4);
         write_data(cmd);
+        let _ = read_data_timeout();
+    }
+
+    fn mouse_cmd_arg(cmd: u8, arg: u8) {
+        write_cmd(0xD4);
+        write_data(cmd);
+        let _ = read_data_timeout();
+        write_cmd(0xD4);
+        write_data(arg);
+        let _ = read_data_timeout();
     }
 
     #[inline]
@@ -527,7 +593,29 @@ mod tests {
             Some(MouseEvent {
                 dx: 5,
                 dy: -3,
+                wheel: 0,
                 left: true,
+                right: false,
+                middle: false,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_intellimouse_wheel_packets() {
+        let mut dec = MousePacketDecoder::new();
+        dec.set_wheel_mode(true);
+        assert_eq!(dec.push_byte(0x08), None);
+        assert_eq!(dec.push_byte(1), None);
+        assert_eq!(dec.push_byte(0), None);
+        // Z = 0xF (wheel down one notch, signed 4-bit -1).
+        assert_eq!(
+            dec.push_byte(0x0F),
+            Some(MouseEvent {
+                dx: 1,
+                dy: 0,
+                wheel: -1,
+                left: false,
                 right: false,
                 middle: false,
             })

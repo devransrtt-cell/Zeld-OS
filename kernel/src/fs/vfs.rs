@@ -41,6 +41,22 @@ pub trait FsBackend {
     fn readdir(&mut self, _components: &[&str]) -> Result<Vec<String>, VfsError> {
         Err(VfsError::Unsupported)
     }
+
+    fn create_dir(&mut self, _components: &[&str]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn write_file(&mut self, _components: &[&str], _data: &[u8]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn unlink(&mut self, _components: &[&str]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn rename(&mut self, _from: &[&str], _to: &[&str]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
 }
 
 struct Mount {
@@ -71,14 +87,11 @@ impl Vfs {
         self.mounts.push(Mount { prefix, backend });
     }
 
-    fn route<'a, 'p>(
-        &'a mut self,
-        path: &'p str,
-    ) -> Result<(&'a mut dyn FsBackend, Vec<&'p str>), VfsError> {
-        let components = split_path(path)?;
+    /// Chooses the longest matching mount for pre-split components.
+    fn match_mount(&self, components: &[&str]) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (index, mount) in self.mounts.iter().enumerate() {
-            let prefix = split_path(&mount.prefix)?;
+            let prefix = split_path(&mount.prefix).ok()?;
             if components.len() >= prefix.len()
                 && components[..prefix.len()] == prefix[..]
                 && best.is_none_or(|(_, len)| prefix.len() > len)
@@ -86,7 +99,15 @@ impl Vfs {
                 best = Some((index, prefix.len()));
             }
         }
-        let (index, len) = best.ok_or(VfsError::NoMount)?;
+        best
+    }
+
+    fn route<'a, 'p>(
+        &'a mut self,
+        path: &'p str,
+    ) -> Result<(&'a mut dyn FsBackend, Vec<&'p str>), VfsError> {
+        let components = split_path(path)?;
+        let (index, len) = self.match_mount(&components).ok_or(VfsError::NoMount)?;
         Ok((
             self.mounts[index].backend.as_mut(),
             components[len..].to_vec(),
@@ -106,6 +127,35 @@ impl Vfs {
     pub fn readdir(&mut self, path: &str) -> Result<Vec<String>, VfsError> {
         let (backend, components) = self.route(path)?;
         backend.readdir(&components)
+    }
+
+    pub fn create_dir(&mut self, path: &str) -> Result<(), VfsError> {
+        let (backend, components) = self.route(path)?;
+        backend.create_dir(&components)
+    }
+
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), VfsError> {
+        let (backend, components) = self.route(path)?;
+        backend.write_file(&components, data)
+    }
+
+    pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+        let (backend, components) = self.route(path)?;
+        backend.unlink(&components)
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let from_components = split_path(from)?;
+        let to_components = split_path(to)?;
+        let (from_index, from_len) = self
+            .match_mount(&from_components)
+            .ok_or(VfsError::NoMount)?;
+        let (to_index, to_len) = self.match_mount(&to_components).ok_or(VfsError::NoMount)?;
+        if from_index != to_index {
+            return Err(VfsError::InvalidPath);
+        }
+        let backend = self.mounts[from_index].backend.as_mut();
+        backend.rename(&from_components[from_len..], &to_components[to_len..])
     }
 
     /// Number of mounted filesystems.
@@ -250,6 +300,63 @@ impl FsBackend for Fat32Backend {
         };
         self.volume.list_directory(cluster).map_err(map_fat)
     }
+
+    fn create_dir(&mut self, components: &[&str]) -> Result<(), VfsError> {
+        let name = root_83(components)?;
+        self.volume
+            .create_root_dir(name)
+            .map(|_| ())
+            .map_err(map_fat)
+    }
+
+    fn write_file(&mut self, components: &[&str], data: &[u8]) -> Result<(), VfsError> {
+        let name = root_83(components)?;
+        let path = sole_component(components)?;
+        if self.resolve(components)?.is_some() {
+            self.volume.delete_root_file(path).map_err(map_fat)?;
+        }
+        self.volume
+            .create_root_file(name, data)
+            .map(|_| ())
+            .map_err(map_fat)
+    }
+
+    fn unlink(&mut self, components: &[&str]) -> Result<(), VfsError> {
+        let path = sole_component(components)?;
+        self.volume.delete_root_file(path).map_err(map_fat)
+    }
+
+    fn rename(&mut self, from: &[&str], to: &[&str]) -> Result<(), VfsError> {
+        let old = sole_component(from)?;
+        let new = root_83(to)?;
+        self.volume.rename_root_file(old, new).map_err(map_fat)
+    }
+}
+
+/// Only flat root-level writes are supported by the ESP backend.
+fn sole_component<'a>(components: &'a [&'a str]) -> Result<&'a str, VfsError> {
+    match components {
+        [name] => Ok(name),
+        [] => Err(VfsError::InvalidPath),
+        _ => Err(VfsError::Unsupported),
+    }
+}
+
+/// Converts `name` to an uppercase 8.3 directory entry name.
+fn root_83(components: &[&str]) -> Result<[u8; 11], VfsError> {
+    let name = sole_component(components)?;
+    let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+    if stem.is_empty() || stem.len() > 8 || ext.len() > 3 {
+        return Err(VfsError::InvalidPath);
+    }
+    let mut out = [b' '; 11];
+    for (slot, byte) in stem.bytes().enumerate() {
+        out[slot] = byte.to_ascii_uppercase();
+    }
+    for (slot, byte) in ext.bytes().enumerate() {
+        out[8 + slot] = byte.to_ascii_uppercase();
+    }
+    Ok(out)
 }
 
 /// Gate error type bridging VFS, ZeldFS and FAT32 failures.
@@ -478,5 +585,17 @@ mod tests {
             vfs.read("/nothing/here", &mut [0u8; 4]).unwrap_err(),
             VfsError::NotFound
         );
+    }
+
+    #[test]
+    fn fat_name_conversion_is_uppercase_8_3() {
+        assert_eq!(root_83(&["notlar.txt"]).unwrap(), *b"NOTLAR  TXT");
+        assert_eq!(root_83(&["A"]).unwrap(), *b"A          ");
+        assert_eq!(
+            root_83(&["too-long-name.txt"]).unwrap_err(),
+            VfsError::InvalidPath
+        );
+        assert_eq!(root_83(&["a", "b"]).unwrap_err(), VfsError::Unsupported);
+        assert_eq!(root_83(&[]).unwrap_err(), VfsError::InvalidPath);
     }
 }

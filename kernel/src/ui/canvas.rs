@@ -480,6 +480,12 @@ impl Canvas {
 
     /// Draws a crisp 12x16 arrow cursor with dark border and white fill at `(x, y)`.
     pub fn draw_cursor(&mut self, x: i32, y: i32) {
+        self.draw_cursor_scaled(x, y, 1);
+    }
+
+    /// Draws the arrow cursor at an integer pixel scale (2 = HiDPI).
+    pub fn draw_cursor_scaled(&mut self, x: i32, y: i32, scale: i32) {
+        let scale = scale.max(1);
         const CURSOR: [&[u8; 12]; 16] = [
             b"X...........",
             b"XX..........",
@@ -499,21 +505,25 @@ impl Canvas {
             b".....XXXX...",
         ];
         for (dy, row) in CURSOR.iter().enumerate() {
-            let py = y + dy as i32;
-            if py < 0 || py >= self.height as i32 {
-                continue;
-            }
             for (dx, &cell) in row.iter().enumerate() {
-                let px = x + dx as i32;
-                if px < 0 || px >= self.width as i32 {
-                    continue;
-                }
                 let color = match cell {
                     b'X' => 0x090D18,
                     b'W' => 0xF8FAFC,
                     _ => continue,
                 };
-                self.pixels[py as usize * self.width + px as usize] = color;
+                for sy in 0..scale {
+                    let py = y + dy as i32 * scale + sy;
+                    if py < 0 || py >= self.height as i32 {
+                        continue;
+                    }
+                    for sx in 0..scale {
+                        let px = x + dx as i32 * scale + sx;
+                        if px < 0 || px >= self.width as i32 {
+                            continue;
+                        }
+                        self.pixels[py as usize * self.width + px as usize] = color;
+                    }
+                }
             }
         }
     }

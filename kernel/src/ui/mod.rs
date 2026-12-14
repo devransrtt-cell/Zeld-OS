@@ -4,3 +4,4 @@ pub mod canvas;
 pub mod compositor;
 pub mod desktop;
 pub mod font;
+pub mod menu;

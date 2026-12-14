@@ -6,7 +6,7 @@ extern crate alloc;
 
 use alloc::borrow::ToOwned;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -14,17 +14,19 @@ use crate::drivers::ps2::{KeyEvent, MouseEvent};
 
 use super::canvas::{Canvas, Rect, generate_aurora_wallpaper};
 use super::font::{GLYPH_H, GLYPH_W};
+use super::menu::{MenuAction, MenuState, desktop_menu, taskbar_menu};
 
 const TASKBAR_H: i32 = 48;
 const TITLEBAR_H: i32 = 34;
 const BTN_R: i32 = 7;
 const START_MENU_W: i32 = 420;
-const START_MENU_H: i32 = 390;
-const START_TILE_Y: i32 = 90;
+const START_MENU_H: i32 = 470;
+const START_TILE_Y: i32 = 88;
 const START_TILE_STEP: i32 = 88;
+const START_TILE_ROW_STEP: i32 = 88;
 const START_TILE_W: i32 = 80;
 const START_TILE_H: i32 = 84;
-const START_REC_Y: i32 = 196;
+const START_REC_Y: i32 = 292;
 const START_REC_STEP: i32 = 38;
 const START_REC_H: i32 = 34;
 const START_REC_W: i32 = 340;
@@ -38,6 +40,22 @@ const FILES_SIDEBAR_W: i32 = 116;
 const FILES_HEADER_H: i32 = 28;
 const FILES_ROW_H: i32 = 21;
 const FILES_SIDEBAR_ROW_H: i32 = 26;
+const TAB_STRIP_H: i32 = 26;
+const TAB_W: i32 = 124;
+const TAB_GAP: i32 = 3;
+const DRAG_THRESHOLD: i32 = 3;
+const DOUBLE_CLICK_TICKS: u64 = 40;
+const WHEEL_STEP: i32 = 2;
+
+/// Mild pointer acceleration: fast flicks travel further, slow aiming stays precise.
+#[inline]
+fn accelerate_pointer(delta: i32) -> i32 {
+    if delta.abs() <= 1 {
+        delta
+    } else {
+        delta + delta.signum() * (delta.abs() / 4).min(6)
+    }
+}
 
 /// Power action requested from the Start menu or terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,9 +86,29 @@ pub enum WindowId {
     Terminal,
     Files,
     Notepad,
+    Calculator,
+    Settings,
+    TaskManager,
     SysInfo,
     About,
 }
+
+/// Stable order used by the dock, desktop icons and Start menu.
+const APP_ORDER: [WindowId; 8] = [
+    WindowId::Terminal,
+    WindowId::Files,
+    WindowId::Notepad,
+    WindowId::Calculator,
+    WindowId::Settings,
+    WindowId::TaskManager,
+    WindowId::SysInfo,
+    WindowId::About,
+];
+
+const DOCK_SLOT_W: i32 = 52;
+const DOCK_CLUSTER_W: i32 = 56 + APP_ORDER.len() as i32 * DOCK_SLOT_W;
+const ICON_COL_W: i32 = 84;
+const ICON_ROW_H: i32 = 86;
 
 impl WindowId {
     const fn title(self) -> &'static str {
@@ -78,6 +116,9 @@ impl WindowId {
             Self::Terminal => "Zeld Terminal",
             Self::Files => "Dosya Gezgini",
             Self::Notepad => "Not Defteri",
+            Self::Calculator => "Hesap Makinesi",
+            Self::Settings => "Ayarlar",
+            Self::TaskManager => "Gorev Yoneticisi",
             Self::SysInfo => "Sistem Monitoru",
             Self::About => "Zeld OS Hakkinda",
         }
@@ -88,8 +129,25 @@ impl WindowId {
             Self::Terminal => 0x0284C7,
             Self::Files => 0xF59E0B,
             Self::Notepad => 0x2563EB,
+            Self::Calculator => 0x7C3AED,
+            Self::Settings => 0x64748B,
+            Self::TaskManager => 0x0D9488,
             Self::SysInfo => 0x0D9488,
             Self::About => 0x2563EB,
+        }
+    }
+
+    /// Short label used by dock tooltips, Start tiles and desktop icons.
+    const fn short_title(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Files => "Dosyalar",
+            Self::Notepad => "Not Defteri",
+            Self::Calculator => "Hesap",
+            Self::Settings => "Ayarlar",
+            Self::TaskManager => "Gorev",
+            Self::SysInfo => "Monitor",
+            Self::About => "Hakkinda",
         }
     }
 }
@@ -129,6 +187,17 @@ enum HoverTarget {
     DesktopIcon(WindowId),
 }
 
+/// Hit-test result used by the double-click state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickTarget {
+    None,
+    DesktopIcon(WindowId),
+    DockApp(WindowId),
+    WindowTitle(WindowId),
+    WindowBody(WindowId),
+    Taskbar,
+}
+
 /// Interactive Zeld Bloom desktop compositor state.
 pub struct DesktopState {
     width: i32,
@@ -141,6 +210,7 @@ pub struct DesktopState {
     mouse_x: i32,
     mouse_y: i32,
     prev_left: bool,
+    prev_middle: bool,
     hover: HoverTarget,
     dragging: Option<(WindowId, i32, i32)>,
     compositor: super::compositor::Compositor,
@@ -155,10 +225,7 @@ pub struct DesktopState {
     notepad_context_x: i32,
     notepad_context_y: i32,
     prev_right: bool,
-    desktop_context_open: bool,
-    taskbar_context_open: bool,
-    context_x: i32,
-    context_y: i32,
+    context_menu: Option<MenuState>,
     single_click_pending: bool,
     last_click_x: i32,
     last_click_y: i32,
@@ -166,11 +233,37 @@ pub struct DesktopState {
     files_esp_entries: Vec<(String, bool)>,
     files_section: usize,
     files_selected: usize,
+    calc_display: String,
+    calc_acc: i64,
+    calc_pending: Option<char>,
+    calc_fresh: bool,
+    settings_tab: usize,
+    task_tab: usize,
+    term_tabs: Vec<String>,
+    term_active: usize,
+    files_tabs: Vec<String>,
+    files_active: usize,
+    notepad_tabs: Vec<(String, String, bool)>,
+    notepad_active: usize,
     uptime_secs: u64,
     dirty_rect: Option<Rect>,
+    tick_now: u64,
+    last_click_tick: u64,
+    last_click_target: ClickTarget,
+    pending_drag: Option<(WindowId, i32, i32, i32, i32)>,
+    file_drag: Option<(usize, i32, i32, bool)>,
+    icon_drag: Option<(WindowId, i32, i32, bool)>,
 }
 
 impl DesktopState {
+    /// Top-left corner of desktop icon `slot` in the two-column grid.
+    #[must_use]
+    const fn icon_origin(slot: usize) -> (i32, i32) {
+        let col = (slot / 4) as i32;
+        let row = (slot % 4) as i32;
+        (14 + col * ICON_COL_W, 18 + row * ICON_ROW_H)
+    }
+
     /// Creates the modern desktop layout scaled cleanly for `width x height` (800x600+).
     #[must_use]
     pub fn new(width: usize, height: usize, snapshot: SystemSnapshot) -> Self {
@@ -229,6 +322,33 @@ impl DesktopState {
                 open: false,
                 minimized: false,
             },
+            Window {
+                id: WindowId::Calculator,
+                x: (w - 300) / 2 + 40,
+                y: 150,
+                w: 300.min(w - 40),
+                h: 360.min(h - TASKBAR_H - 90),
+                open: false,
+                minimized: false,
+            },
+            Window {
+                id: WindowId::Settings,
+                x: (w - 640).max(30) / 2,
+                y: 60,
+                w: 640.min(w - 40),
+                h: 440.min(h - TASKBAR_H - 80),
+                open: false,
+                minimized: false,
+            },
+            Window {
+                id: WindowId::TaskManager,
+                x: (w - 580).max(30) / 2,
+                y: 80,
+                w: 580.min(w - 40),
+                h: 400.min(h - TASKBAR_H - 80),
+                open: false,
+                minimized: false,
+            },
         ];
 
         let term_lines = vec![
@@ -257,6 +377,7 @@ impl DesktopState {
             mouse_x: w / 2,
             mouse_y: h / 2,
             prev_left: false,
+            prev_middle: false,
             hover: HoverTarget::None,
             dragging: None,
             compositor,
@@ -271,10 +392,7 @@ impl DesktopState {
             notepad_context_x: 0,
             notepad_context_y: 0,
             prev_right: false,
-            desktop_context_open: false,
-            taskbar_context_open: false,
-            context_x: 0,
-            context_y: 0,
+            context_menu: None,
             single_click_pending: false,
             last_click_x: -1000,
             last_click_y: -1000,
@@ -282,8 +400,30 @@ impl DesktopState {
             files_esp_entries: Vec::new(),
             files_section: 0,
             files_selected: 0,
+            calc_display: String::from("0"),
+            calc_acc: 0,
+            calc_pending: None,
+            calc_fresh: true,
+            settings_tab: 0,
+            task_tab: 0,
+            term_tabs: vec![String::from("Terminal 1")],
+            term_active: 0,
+            files_tabs: vec![String::from("Ana Dizin")],
+            files_active: 0,
+            notepad_tabs: vec![(
+                "notlar.txt".to_owned(),
+                "Zeld Not Defteri\n\nYeni notunu yaz...".to_owned(),
+                false,
+            )],
+            notepad_active: 0,
             uptime_secs: 0,
             dirty_rect: Some(Rect::new(0, 0, w, h)),
+            tick_now: 0,
+            last_click_tick: 0,
+            last_click_target: ClickTarget::None,
+            pending_drag: None,
+            file_drag: None,
+            icon_drag: None,
         }
     }
 
@@ -300,6 +440,7 @@ impl DesktopState {
     /// Advances the 100 Hz desktop clock at a 60 Hz-frame cadence.
     /// `frame_tick` should be the monotonic APIC tick count.
     pub fn tick_compositor(&mut self, frame_tick: u64) {
+        self.tick_now = frame_tick;
         if frame_tick % 6 == 0 {
             if self.dragging.is_none() {
                 let new_hover = self.hit_hover(self.mouse_x, self.mouse_y);
@@ -359,7 +500,57 @@ impl DesktopState {
 
     /// Processes one keyboard event and updates terminal / start menu state.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.context_menu.is_some() {
+            let mut action = None;
+            let mut closed = false;
+            if let Some(menu) = &mut self.context_menu {
+                action = menu.on_key(key);
+                closed = menu.is_closed();
+            }
+            if closed {
+                self.context_menu = None;
+            }
+            if let Some(action) = action {
+                self.apply_menu_action(action);
+            }
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+            return;
+        }
+        // Ctrl chords drive tab management for the focused tabbed app.
+        if let KeyEvent::Ctrl(ch) = key {
+            if let Some(id) = self.active_tabbed_window() {
+                match ch {
+                    't' => self.add_tab(id),
+                    'w' => {
+                        let index = self.active_tab(id);
+                        self.close_tab(id, index);
+                    }
+                    '\t' => {
+                        let count = self.tab_titles(id).len();
+                        if count > 0 {
+                            let next = (self.active_tab(id) + 1) % count;
+                            self.set_active_tab(id, next);
+                        }
+                    }
+                    _ => {}
+                }
+                self.mark_window_dirty(id);
+            }
+            return;
+        }
+        // The calculator owns the keyboard while it is the active window.
+        if self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.open && !w.minimized)
+            .is_some_and(|w| w.id == WindowId::Calculator)
+            && self.handle_calculator_key(key)
+        {
+            return;
+        }
         match key {
+            KeyEvent::Ctrl(_) => {}
             KeyEvent::Escape => {
                 if self.start_menu_open {
                     self.start_menu_open = false;
@@ -471,27 +662,54 @@ impl DesktopState {
         }
     }
 
+    /// HiDPI cursor scale (2x on wide displays).
+    fn cursor_scale(&self) -> i32 {
+        if self.width >= 1024 { 2 } else { 1 }
+    }
+
     /// Processes relative mouse movement and left-button clicks / drags using dirty rects.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
         self.compositor.record_mouse_packet();
+        let scale = self.cursor_scale();
+        let cursor_w = CURSOR_W * scale;
+        let cursor_h = CURSOR_H * scale;
         let old_cursor = Rect::new(
             self.mouse_x - 4,
             self.mouse_y - 4,
-            CURSOR_W + 8,
-            CURSOR_H + 8,
+            cursor_w + 8,
+            cursor_h + 8,
         );
-        let new_x = (self.mouse_x + i32::from(ev.dx)).clamp(0, self.width - 1);
-        let new_y = (self.mouse_y + i32::from(ev.dy)).clamp(0, self.height - 1);
+        self.handle_wheel(ev.wheel);
+        // No acceleration while dragging or measuring the drag threshold: the
+        // window must track the pointer 1:1.
+        let precise = self.dragging.is_some() || self.pending_drag.is_some();
+        let step_x = if precise {
+            i32::from(ev.dx)
+        } else {
+            accelerate_pointer(i32::from(ev.dx))
+        };
+        let step_y = if precise {
+            i32::from(ev.dy)
+        } else {
+            accelerate_pointer(i32::from(ev.dy))
+        };
+        let new_x = (self.mouse_x + step_x).clamp(0, self.width - 1);
+        let new_y = (self.mouse_y + step_y).clamp(0, self.height - 1);
         let moved = new_x != self.mouse_x || new_y != self.mouse_y;
 
         if moved {
             self.mouse_x = new_x;
             self.mouse_y = new_y;
-            let new_cursor = Rect::new(new_x - 4, new_y - 4, CURSOR_W + 8, CURSOR_H + 8);
+            let new_cursor = Rect::new(new_x - 4, new_y - 4, cursor_w + 8, cursor_h + 8);
             // Cursor is redrawn as part of the composited dirty region. Full-frame
             // repaint is intentionally avoided: software blotting 1280x720 is the
             // cause of low mouse-motion FPS and visible packet-jitter tails.
             self.mark_dirty_rect(old_cursor.union(new_cursor));
+        }
+
+        if moved && let Some(menu) = &mut self.context_menu {
+            let _ = menu.on_move(self.mouse_x, self.mouse_y);
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
         }
 
         let pressed = ev.left && !self.prev_left;
@@ -499,9 +717,48 @@ impl DesktopState {
         self.prev_right = ev.right;
         let released = !ev.left && self.prev_left;
         self.prev_left = ev.left;
+        let middle_pressed = ev.middle && !self.prev_middle;
+        self.prev_middle = ev.middle;
+
+        if middle_pressed {
+            self.middle_click_tab(self.mouse_x, self.mouse_y);
+        }
 
         if released {
             self.dragging = None;
+            self.pending_drag = None;
+            self.finish_drag();
+        }
+
+        // Track drag candidates for file rows and desktop icons.
+        if let Some((index, sx, sy, active)) = self.file_drag
+            && !active
+            && ((self.mouse_x - sx).abs() >= DRAG_THRESHOLD
+                || (self.mouse_y - sy).abs() >= DRAG_THRESHOLD)
+        {
+            self.file_drag = Some((index, sx, sy, true));
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+        }
+        if let Some((id, sx, sy, active)) = self.icon_drag
+            && !active
+            && ((self.mouse_x - sx).abs() >= DRAG_THRESHOLD
+                || (self.mouse_y - sy).abs() >= DRAG_THRESHOLD)
+        {
+            self.icon_drag = Some((id, sx, sy, true));
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+        }
+
+        // Promote a press on a title bar to a real drag only after the pointer
+        // has moved past the jitter threshold; a click therefore never nudges
+        // the window.
+        if ev.left
+            && self.dragging.is_none()
+            && let Some((win_id, off_x, off_y, start_x, start_y)) = self.pending_drag
+            && ((self.mouse_x - start_x).abs() >= DRAG_THRESHOLD
+                || (self.mouse_y - start_y).abs() >= DRAG_THRESHOLD)
+        {
+            self.dragging = Some((win_id, off_x, off_y));
+            self.pending_drag = None;
         }
 
         if ev.left
@@ -537,72 +794,74 @@ impl DesktopState {
             self.mark_window_dirty(WindowId::Notepad);
         } else if right_pressed {
             let bar_y = self.height - TASKBAR_H;
-            self.context_x = self.mouse_x;
-            self.context_y = self.mouse_y;
-            if (bar_y..self.height).contains(&self.mouse_y) {
-                self.taskbar_context_open = true;
-                self.desktop_context_open = false;
-                self.mark_dirty_rect(self.taskbar_bounds());
+            let (menu, x, y) = if (bar_y..self.height).contains(&self.mouse_y) {
+                (
+                    taskbar_menu(!self.start_menu_open),
+                    self.mouse_x,
+                    self.mouse_y - 190,
+                )
             } else {
-                self.desktop_context_open = true;
-                self.taskbar_context_open = false;
-                self.mark_dirty_rect(Rect::new(self.mouse_x - 4, self.mouse_y - 4, 180, 96));
+                (desktop_menu(false, false), self.mouse_x, self.mouse_y)
+            };
+            let mut state = MenuState::new(menu, x, y);
+            state.clamp_to(self.width, self.height);
+            self.context_menu = Some(state);
+            // Menus are transient; repaint the whole frame so no stale pixels
+            // from the previous flyout survive.
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+        }
+
+        // An open popup consumes the press: either it selects an action or it
+        // closes and the click does not fall through to the desktop.
+        if pressed && let Some(menu) = &mut self.context_menu {
+            let action = menu.on_click(self.mouse_x, self.mouse_y);
+            if menu.is_closed() {
+                self.context_menu = None;
             }
+            self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+            if let Some(action) = action {
+                self.apply_menu_action(action);
+            }
+            return;
         }
 
         if pressed {
             let same_click = (self.mouse_x - self.last_click_x).abs() < 8
                 && (self.mouse_y - self.last_click_y).abs() < 8;
-            if self.single_click_pending && same_click {
-                self.open_and_focus(WindowId::Notepad);
-                self.mark_window_dirty(WindowId::Notepad);
+            let target = self.click_target(self.mouse_x, self.mouse_y);
+            let within_time =
+                self.tick_now.saturating_sub(self.last_click_tick) <= DOUBLE_CLICK_TICKS;
+            let double = self.single_click_pending
+                && same_click
+                && within_time
+                && target != ClickTarget::None
+                && target == self.last_click_target;
+            if double {
+                match target {
+                    ClickTarget::DesktopIcon(id) | ClickTarget::DockApp(id) => {
+                        self.open_and_focus(id);
+                        self.mark_window_dirty(id);
+                        self.mark_dirty_rect(self.taskbar_center_bounds());
+                    }
+                    ClickTarget::WindowTitle(id) => {
+                        self.bring_to_front(id);
+                        self.mark_window_dirty(id);
+                    }
+                    _ => {}
+                }
                 self.single_click_pending = false;
             } else {
                 self.single_click_pending = true;
                 self.last_click_x = self.mouse_x;
                 self.last_click_y = self.mouse_y;
+                self.last_click_tick = self.tick_now;
+                self.last_click_target = target;
             }
-            if self.desktop_context_open || self.taskbar_context_open {
-                let menu_h = 96;
-                let mx = self.context_x.min(self.width - 180);
-                let my = self.context_y.min(self.height - TASKBAR_H - menu_h);
-                if (mx..mx + 180).contains(&self.mouse_x)
-                    && (my..my + menu_h).contains(&self.mouse_y)
-                {
-                    let row = (self.mouse_y - my) / 32;
-                    if self.desktop_context_open {
-                        match row {
-                            0 => {
-                                self.open_and_focus(WindowId::Terminal);
-                                self.mark_window_dirty(WindowId::Terminal);
-                            }
-                            1 => {
-                                self.open_and_focus(WindowId::Notepad);
-                                self.mark_window_dirty(WindowId::Notepad);
-                            }
-                            _ => {
-                                self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
-                            }
-                        }
-                    } else if self.taskbar_context_open {
-                        match row {
-                            0 => {
-                                self.open_and_focus(WindowId::SysInfo);
-                                self.mark_window_dirty(WindowId::SysInfo);
-                            }
-                            1 => {
-                                self.start_menu_open = false;
-                                self.mark_dirty_rect(self.taskbar_bounds());
-                            }
-                            _ => {}
-                        }
-                    }
-                    self.desktop_context_open = false;
-                    self.taskbar_context_open = false;
-                    return;
-                }
-                self.desktop_context_open = false;
-                self.taskbar_context_open = false;
+            if let ClickTarget::DesktopIcon(id) = target {
+                self.icon_drag = Some((id, self.mouse_x, self.mouse_y, false));
+            }
+            if let Some(index) = self.files_row_hit(self.mouse_x, self.mouse_y) {
+                self.file_drag = Some((index, self.mouse_x, self.mouse_y, false));
             }
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             if let Some(win) = self
@@ -614,7 +873,7 @@ impl DesktopState {
                 && (win.y..win.y + win.h).contains(&self.mouse_y)
             {
                 let bx = win.x + 14;
-                let top = win.y + TITLEBAR_H + 10;
+                let top = win.y + TITLEBAR_H + TAB_STRIP_H + 10;
                 if (bx..bx + 64).contains(&self.mouse_x) && (top..top + 24).contains(&self.mouse_y)
                 {
                     if let Err(err) = self.open_notepad_from_fat32() {
@@ -725,9 +984,76 @@ impl DesktopState {
         }
     }
 
+    /// Wheel scrolls the visible file list (and later terminal history).
+    fn handle_wheel(&mut self, delta: i8) {
+        if delta == 0 {
+            return;
+        }
+        let direction = if delta < 0 { 1 } else { -1 };
+        let Some(win) = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.open && !w.minimized && w.id == WindowId::Files)
+            .copied()
+        else {
+            return;
+        };
+        if !(win.x..win.x + win.w).contains(&self.mouse_x)
+            || !(win.y..win.y + win.h).contains(&self.mouse_y)
+        {
+            return;
+        }
+        let count = self.files_rows().len();
+        if count == 0 {
+            return;
+        }
+        let current = self.files_selected.min(count - 1) as i32;
+        let next = (current + direction * WHEEL_STEP).clamp(0, count as i32 - 1);
+        if next as usize != self.files_selected {
+            self.files_selected = next as usize;
+            self.mark_window_dirty(WindowId::Files);
+        }
+    }
+
+    /// Classifies the widget under the cursor for double-click tracking.
+    fn click_target(&self, px: i32, py: i32) -> ClickTarget {
+        let bar_y = self.height - TASKBAR_H;
+        let cluster_x = (self.width - DOCK_CLUSTER_W) / 2;
+        if (bar_y..self.height).contains(&py) {
+            for (i, id) in APP_ORDER.into_iter().enumerate() {
+                let ax = cluster_x + 56 + (i as i32) * DOCK_SLOT_W;
+                if (ax..ax + 44).contains(&px) {
+                    return ClickTarget::DockApp(id);
+                }
+            }
+            return ClickTarget::Taskbar;
+        }
+        for idx in (0..self.windows.len()).rev() {
+            let win = self.windows[idx];
+            if !win.open || win.minimized {
+                continue;
+            }
+            if (win.x..win.x + win.w).contains(&px) && (win.y..win.y + win.h).contains(&py) {
+                return if py < win.y + TITLEBAR_H {
+                    ClickTarget::WindowTitle(win.id)
+                } else {
+                    ClickTarget::WindowBody(win.id)
+                };
+            }
+        }
+        for (slot, id) in APP_ORDER.into_iter().enumerate() {
+            let (ix, iy) = Self::icon_origin(slot);
+            if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
+                return ClickTarget::DesktopIcon(id);
+            }
+        }
+        ClickTarget::None
+    }
+
     fn hit_hover(&self, px: i32, py: i32) -> HoverTarget {
         let bar_y = self.height - TASKBAR_H;
-        let cluster_x = (self.width - 320) / 2;
+        let cluster_x = (self.width - DOCK_CLUSTER_W) / 2;
 
         if self.start_menu_open {
             let mx = (self.width - START_MENU_W) / 2;
@@ -744,17 +1070,8 @@ impl DesktopState {
             if (cluster_x..cluster_x + 42).contains(&px) {
                 return HoverTarget::StartBtn;
             }
-            for (i, id) in [
-                WindowId::Terminal,
-                WindowId::Files,
-                WindowId::Notepad,
-                WindowId::SysInfo,
-                WindowId::About,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let ax = cluster_x + 56 + (i as i32) * 52;
+            for (i, id) in APP_ORDER.into_iter().enumerate() {
+                let ax = cluster_x + 56 + (i as i32) * DOCK_SLOT_W;
                 if (ax..ax + 44).contains(&px) {
                     return HoverTarget::DockApp(id);
                 }
@@ -782,18 +1099,8 @@ impl DesktopState {
             }
         }
 
-        for (slot, id) in [
-            WindowId::Terminal,
-            WindowId::Files,
-            WindowId::Notepad,
-            WindowId::SysInfo,
-            WindowId::About,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let ix = 14;
-            let iy = 18 + (slot as i32) * 86;
+        for (slot, id) in APP_ORDER.into_iter().enumerate() {
+            let (ix, iy) = Self::icon_origin(slot);
             if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
                 return HoverTarget::DesktopIcon(id);
             }
@@ -802,24 +1109,30 @@ impl DesktopState {
         HoverTarget::None
     }
 
+    fn tile_origin(&self, index: i32, mx: i32, my: i32) -> (i32, i32) {
+        let col = index % 4;
+        let row = index / 4;
+        (
+            mx + 22 + col * START_TILE_STEP,
+            my + START_TILE_Y + row * START_TILE_ROW_STEP,
+        )
+    }
+
     fn hit_start_menu_tile(&self, px: i32, py: i32, mx: i32, my: i32) -> Option<WindowId> {
-        let ty = my + START_TILE_Y;
-        if !(ty..ty + START_TILE_H).contains(&py) {
-            return None;
-        }
-        for (i, id) in [
-            WindowId::Terminal,
-            WindowId::Files,
-            WindowId::Notepad,
-            WindowId::SysInfo,
-            WindowId::About,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let tx = mx + 22 + (i as i32) * START_TILE_STEP;
-            if (tx..tx + START_TILE_W).contains(&px) {
+        let query = self.start_search.to_lowercase();
+        let mut visible = 0i32;
+        for id in APP_ORDER {
+            let label = id.short_title();
+            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                continue;
+            }
+            let (tx, ty) = self.tile_origin(visible, mx, my);
+            if (tx..tx + START_TILE_W).contains(&px) && (ty..ty + START_TILE_H).contains(&py) {
                 return Some(id);
+            }
+            visible += 1;
+            if visible >= 8 {
+                break;
             }
         }
         None
@@ -841,7 +1154,7 @@ impl DesktopState {
     }
 
     fn on_files_click(&mut self, wx: i32, wy: i32, ww: i32, wh: i32, px: i32, py: i32) {
-        let cy = wy + TITLEBAR_H + 6;
+        let cy = wy + TITLEBAR_H + TAB_STRIP_H + 6;
         if (wx + 8..wx + 8 + FILES_SIDEBAR_W).contains(&px) && (cy..wy + wh - 8).contains(&py) {
             for slot in 0..3usize {
                 let ry = cy + 34 + slot as i32 * FILES_SIDEBAR_ROW_H;
@@ -900,7 +1213,7 @@ impl DesktopState {
 
     fn on_left_click(&mut self, px: i32, py: i32) {
         let bar_y = self.height - TASKBAR_H;
-        let cluster_x = (self.width - 320) / 2;
+        let cluster_x = (self.width - DOCK_CLUSTER_W) / 2;
 
         // 1. Centered Start button.
         if (bar_y..self.height).contains(&py) && (cluster_x..cluster_x + 42).contains(&px) {
@@ -936,17 +1249,8 @@ impl DesktopState {
 
         // 3. Taskbar app icons.
         if (bar_y..self.height).contains(&py) {
-            for (i, id) in [
-                WindowId::Terminal,
-                WindowId::Files,
-                WindowId::Notepad,
-                WindowId::SysInfo,
-                WindowId::About,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let ax = cluster_x + 56 + (i as i32) * 52;
+            for (i, id) in APP_ORDER.into_iter().enumerate() {
+                let ax = cluster_x + 56 + (i as i32) * DOCK_SLOT_W;
                 if (ax..ax + 44).contains(&px) {
                     self.toggle_or_focus_from_dock(id);
                     self.mark_window_dirty(id);
@@ -972,6 +1276,7 @@ impl DesktopState {
                         self.windows[idx].open = false;
                         self.windows[idx].minimized = false;
                         self.dragging = None;
+                        self.pending_drag = None;
                         self.mark_dirty_rect(win.bounds());
                         self.mark_dirty_rect(self.taskbar_center_bounds());
                         return;
@@ -979,18 +1284,53 @@ impl DesktopState {
                     if (px - min_cx).abs() <= BTN_R + 3 && (py - cy).abs() <= BTN_R + 3 {
                         self.windows[idx].minimized = true;
                         self.dragging = None;
+                        self.pending_drag = None;
                         self.mark_dirty_rect(win.bounds());
                         self.mark_dirty_rect(self.taskbar_center_bounds());
                         return;
                     }
                     self.bring_to_front(win.id);
-                    self.dragging = Some((win.id, px - win.x, py - win.y));
+                    self.pending_drag = Some((win.id, px - win.x, py - win.y, px, py));
                     self.mark_dirty_rect(win.bounds());
                     self.mark_dirty_rect(self.taskbar_center_bounds());
                     return;
                 }
+                if matches!(
+                    win.id,
+                    WindowId::Terminal | WindowId::Files | WindowId::Notepad
+                ) && let Some((index, close)) = self.tab_hit(&win, px, py)
+                {
+                    if close {
+                        self.close_tab(win.id, index);
+                    } else {
+                        self.set_active_tab(win.id, index);
+                    }
+                    return;
+                }
                 if win.id == WindowId::Files {
                     self.on_files_click(win.x, win.y, win.w, win.h, px, py);
+                }
+                if win.id == WindowId::Calculator
+                    && let Some(key) = self.calc_button_at(&win, px, py)
+                {
+                    let _ = self.handle_calculator_key(key);
+                }
+                if win.id == WindowId::Settings {
+                    let tab_w = (win.w - 28) / 3;
+                    let tab_y = win.y + TITLEBAR_H + 8;
+                    if (tab_y..tab_y + 30).contains(&py) && px >= win.x + 14 {
+                        let tab = ((px - win.x - 14) / tab_w.max(1)).clamp(0, 2) as usize;
+                        self.settings_tab = tab;
+                        self.mark_window_dirty(WindowId::Settings);
+                    }
+                }
+                if win.id == WindowId::TaskManager {
+                    let tab_w = (win.w - 28) / 2;
+                    let tab_y = win.y + TITLEBAR_H + 8;
+                    if (tab_y..tab_y + 30).contains(&py) && px >= win.x + 14 {
+                        self.task_tab = ((px - win.x - 14) / tab_w.max(1)).clamp(0, 1) as usize;
+                        self.mark_window_dirty(WindowId::TaskManager);
+                    }
                 }
                 self.bring_to_front(win.id);
                 self.mark_dirty_rect(win.bounds());
@@ -1000,18 +1340,8 @@ impl DesktopState {
         }
 
         // 5. Desktop icons on the left column.
-        for (slot, id) in [
-            WindowId::Terminal,
-            WindowId::Files,
-            WindowId::Notepad,
-            WindowId::SysInfo,
-            WindowId::About,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let ix = 14;
-            let iy = 18 + (slot as i32) * 86;
+        for (slot, id) in APP_ORDER.into_iter().enumerate() {
+            let (ix, iy) = Self::icon_origin(slot);
             if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
                 self.open_and_focus(id);
                 self.mark_window_dirty(id);
@@ -1091,7 +1421,7 @@ impl DesktopState {
 
     fn notepad_index_from_point(&self, px: i32, py: i32, win: Window) -> usize {
         let lx = px - (win.x + 22);
-        let ly = py - (win.y + TITLEBAR_H + 20);
+        let ly = py - (win.y + TITLEBAR_H + TAB_STRIP_H + 20);
         if lx < 0 || ly < 0 {
             return 0;
         }
@@ -1252,12 +1582,561 @@ impl DesktopState {
             .any(|w| w.id == id && w.open && !w.minimized)
     }
 
+    /// Topmost visible tabbed application.
+    fn active_tabbed_window(&self) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| {
+                w.open
+                    && !w.minimized
+                    && matches!(
+                        w.id,
+                        WindowId::Terminal | WindowId::Files | WindowId::Notepad
+                    )
+            })
+            .map(|w| w.id)
+    }
+
+    fn tab_titles(&self, id: WindowId) -> Vec<String> {
+        match id {
+            WindowId::Terminal => self.term_tabs.clone(),
+            WindowId::Files => self.files_tabs.clone(),
+            WindowId::Notepad => self
+                .notepad_tabs
+                .iter()
+                .map(|(name, _, _)| name.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn active_tab(&self, id: WindowId) -> usize {
+        match id {
+            WindowId::Terminal => self.term_active,
+            WindowId::Files => self.files_active,
+            WindowId::Notepad => self.notepad_active,
+            _ => 0,
+        }
+    }
+
+    /// Persists the live notepad buffer into its tab slot.
+    fn store_notepad_active(&mut self) {
+        if let Some(slot) = self.notepad_tabs.get_mut(self.notepad_active) {
+            slot.0 = self.notepad_filename.clone();
+            slot.1 = self.notepad_text.clone();
+            slot.2 = self.notepad_dirty;
+        }
+    }
+
+    /// Loads a notepad tab slot into the live buffer.
+    fn load_notepad_tab(&mut self, index: usize) {
+        if let Some((name, text, dirty)) = self.notepad_tabs.get(index).cloned() {
+            self.notepad_active = index;
+            self.notepad_filename = name;
+            self.notepad_text = text;
+            self.notepad_dirty = dirty;
+            self.notepad_selection = None;
+        }
+    }
+
+    fn set_active_tab(&mut self, id: WindowId, index: usize) {
+        match id {
+            WindowId::Terminal => {
+                if index < self.term_tabs.len() {
+                    self.term_active = index;
+                }
+            }
+            WindowId::Files => {
+                if index < self.files_tabs.len() {
+                    self.files_active = index;
+                    self.files_selected = 0;
+                }
+            }
+            WindowId::Notepad
+                if index < self.notepad_tabs.len() && index != self.notepad_active =>
+            {
+                self.store_notepad_active();
+                self.load_notepad_tab(index);
+            }
+            _ => {}
+        }
+        self.mark_window_dirty(id);
+    }
+
+    /// Opens a fresh tab in the active tabbed application.
+    fn add_tab(&mut self, id: WindowId) {
+        match id {
+            WindowId::Terminal => {
+                let n = self.term_tabs.len() + 1;
+                self.term_tabs.push(format!("Terminal {n}"));
+                self.term_active = self.term_tabs.len() - 1;
+            }
+            WindowId::Files => {
+                let n = self.files_tabs.len() + 1;
+                self.files_tabs.push(format!("Sekme {n}"));
+                self.files_active = self.files_tabs.len() - 1;
+                self.files_selected = 0;
+            }
+            WindowId::Notepad => {
+                self.store_notepad_active();
+                let n = self.notepad_tabs.len() + 1;
+                self.notepad_tabs
+                    .push((format!("yeni{n}.txt"), String::new(), false));
+                self.notepad_active = self.notepad_tabs.len() - 1;
+                self.notepad_filename = format!("yeni{n}.txt");
+                self.notepad_text.clear();
+                self.notepad_dirty = false;
+                self.notepad_selection = None;
+            }
+            _ => return,
+        }
+        self.mark_window_dirty(id);
+    }
+
+    /// Closes one tab; the last tab of an app is never removed.
+    fn close_tab(&mut self, id: WindowId, index: usize) {
+        let len = match id {
+            WindowId::Terminal => self.term_tabs.len(),
+            WindowId::Files => self.files_tabs.len(),
+            WindowId::Notepad => self.notepad_tabs.len(),
+            _ => return,
+        };
+        if len <= 1 || index >= len {
+            return;
+        }
+        match id {
+            WindowId::Terminal => {
+                self.term_tabs.remove(index);
+                if self.term_active >= self.term_tabs.len() {
+                    self.term_active = self.term_tabs.len() - 1;
+                }
+            }
+            WindowId::Files => {
+                self.files_tabs.remove(index);
+                if self.files_active >= self.files_tabs.len() {
+                    self.files_active = self.files_tabs.len() - 1;
+                }
+            }
+            WindowId::Notepad => {
+                self.store_notepad_active();
+                self.notepad_tabs.remove(index);
+                let next = if index >= self.notepad_tabs.len() {
+                    self.notepad_tabs.len() - 1
+                } else {
+                    index
+                };
+                self.notepad_active = usize::MAX;
+                self.load_notepad_tab(next);
+            }
+            _ => {}
+        }
+        self.mark_window_dirty(id);
+    }
+
+    /// Rectangle of tab `index` inside a window.
+    fn tab_rect(&self, win: &Window, index: usize) -> Rect {
+        Rect::new(
+            win.x + 8 + index as i32 * (TAB_W + TAB_GAP),
+            win.y + TITLEBAR_H + 3,
+            TAB_W,
+            TAB_STRIP_H - 5,
+        )
+    }
+
+    /// Maps a click on the tab strip to `(index, close_zone)`.
+    fn tab_hit(&self, win: &Window, px: i32, py: i32) -> Option<(usize, bool)> {
+        if !(win.y + TITLEBAR_H..win.y + TITLEBAR_H + TAB_STRIP_H).contains(&py) {
+            return None;
+        }
+        let count = self.tab_titles(win.id).len();
+        for index in 0..count {
+            let rect = self.tab_rect(win, index);
+            if (rect.x..rect.x + rect.w).contains(&px) {
+                let close = px >= rect.x + rect.w - 20;
+                return Some((index, close));
+            }
+        }
+        None
+    }
+
+    /// Files-list row under the cursor, if any.
+    fn files_row_hit(&self, px: i32, py: i32) -> Option<usize> {
+        let win = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.open && !w.minimized && w.id == WindowId::Files)?;
+        let cy = win.y + TITLEBAR_H + TAB_STRIP_H + 6;
+        let lx = win.x + 8 + FILES_SIDEBAR_W + 8;
+        if px < lx || px >= win.x + win.w {
+            return None;
+        }
+        let rows_y = cy + FILES_HEADER_H + 6;
+        if py < rows_y || py >= win.y + win.h - 24 {
+            return None;
+        }
+        let index = ((py - rows_y) / FILES_ROW_H) as usize;
+        (index < self.files_rows().len()).then_some(index)
+    }
+
+    /// Sidebar section row under the cursor, if any.
+    fn files_sidebar_hit(&self, px: i32, py: i32) -> Option<usize> {
+        let win = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.open && !w.minimized && w.id == WindowId::Files)?;
+        if px < win.x + 8 || px >= win.x + 8 + FILES_SIDEBAR_W {
+            return None;
+        }
+        let cy = win.y + TITLEBAR_H + TAB_STRIP_H + 6;
+        for slot in 0..3usize {
+            let ry = cy + 34 + slot as i32 * FILES_SIDEBAR_ROW_H;
+            if (ry..ry + FILES_SIDEBAR_ROW_H).contains(&py) {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Resolves an in-flight file/icon drag against the drop targets.
+    fn finish_drag(&mut self) {
+        if let Some((index, _, _, active)) = self.file_drag.take()
+            && active
+        {
+            let name = self
+                .files_rows()
+                .get(index)
+                .map(|(name, _, _)| name.clone())
+                .unwrap_or_default();
+            if let Some(slot) = self.files_sidebar_hit(self.mouse_x, self.mouse_y) {
+                self.files_section = slot;
+                self.files_selected = 0;
+                self.push_term_line(format!("Tasindi: {name} -> bolum {slot}"));
+                self.mark_window_dirty(WindowId::Files);
+            } else if self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized)
+                .is_some_and(|w| {
+                    w.id == WindowId::Notepad
+                        && (w.x..w.x + w.w).contains(&self.mouse_x)
+                        && (w.y..w.y + w.h).contains(&self.mouse_y)
+                })
+            {
+                self.notepad_filename = name.clone();
+                self.notepad_text = format!("Dosya birakildi: {name}");
+                self.notepad_dirty = true;
+                self.push_term_line(format!("Birakildi -> Not Defteri: {name}"));
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+        }
+
+        if let Some((id, _, _, active)) = self.icon_drag.take()
+            && active
+        {
+            let name = format!("{}.lnk", id.short_title());
+            let over_files = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.open && !w.minimized)
+                .is_some_and(|w| {
+                    w.id == WindowId::Files
+                        && (w.x..w.x + w.w).contains(&self.mouse_x)
+                        && (w.y..w.y + w.h).contains(&self.mouse_y)
+                });
+            if over_files {
+                self.files_esp_entries.push((name.clone(), false));
+                self.push_term_line(format!("Kisayol olusturuldu: {name}"));
+                self.mark_window_dirty(WindowId::Files);
+            }
+        }
+        self.mark_dirty_rect(Rect::new(self.mouse_x - 80, self.mouse_y - 10, 160, 20));
+    }
+
+    /// Middle-click closes the tab under the cursor.
+    fn middle_click_tab(&mut self, px: i32, py: i32) {
+        for idx in (0..self.windows.len()).rev() {
+            let win = self.windows[idx];
+            if !win.open || win.minimized {
+                continue;
+            }
+            if !(win.x..win.x + win.w).contains(&px) || !(win.y..win.y + win.h).contains(&py) {
+                continue;
+            }
+            if let Some((index, _)) = self.tab_hit(&win, px, py) {
+                self.close_tab(win.id, index);
+            }
+            return;
+        }
+    }
+
+    fn draw_tab_strip(&self, canvas: &mut Canvas, win: &Window, id: WindowId) {
+        let titles = self.tab_titles(id);
+        if titles.is_empty() {
+            return;
+        }
+        let active = self.active_tab(id).min(titles.len() - 1);
+        canvas.fill_rect_alpha(
+            win.x + 6,
+            win.y + TITLEBAR_H,
+            win.w - 12,
+            TAB_STRIP_H,
+            0x0B1524,
+            190,
+        );
+        for (index, title) in titles.iter().enumerate() {
+            let rect = self.tab_rect(win, index);
+            let selected = index == active;
+            let bg = if selected { 0x1E3350 } else { 0x101B2D };
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, bg, 245);
+            if selected {
+                canvas.fill_rect_alpha(
+                    rect.x + 8,
+                    rect.y + rect.h - 2,
+                    rect.w - 16,
+                    2,
+                    0x38BDF8,
+                    230,
+                );
+            }
+            let label: String = title.chars().take(11).collect();
+            canvas.draw_text(
+                rect.x + 8,
+                rect.y + 8,
+                &label,
+                if selected { 0xF8FAFC } else { 0x94A3B8 },
+            );
+            canvas.draw_text(rect.x + rect.w - 14, rect.y + 8, "x", 0x94A3B8);
+        }
+    }
+
     fn open_and_focus(&mut self, id: WindowId) {
         if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
             win.open = true;
             win.minimized = false;
         }
         self.bring_to_front(id);
+    }
+
+    fn calc_value(&self) -> i64 {
+        let mut value = 0i64;
+        for byte in self.calc_display.bytes() {
+            if byte.is_ascii_digit() {
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(i64::from(byte - b'0'));
+            }
+        }
+        value
+    }
+
+    fn calc_apply_pending(&mut self) {
+        let rhs = self.calc_value();
+        if let Some(op) = self.calc_pending {
+            self.calc_acc = match op {
+                '+' => self.calc_acc.saturating_add(rhs),
+                '-' => self.calc_acc.saturating_sub(rhs),
+                '*' => self.calc_acc.saturating_mul(rhs),
+                '/' => {
+                    if rhs == 0 {
+                        self.calc_display = String::from("Hata");
+                        self.calc_pending = None;
+                        self.calc_fresh = true;
+                        return;
+                    }
+                    self.calc_acc / rhs
+                }
+                _ => rhs,
+            };
+        } else {
+            self.calc_acc = rhs;
+        }
+        self.calc_display = self.calc_acc.to_string();
+        self.calc_fresh = true;
+    }
+
+    fn calc_reset(&mut self) {
+        self.calc_display = String::from("0");
+        self.calc_acc = 0;
+        self.calc_pending = None;
+        self.calc_fresh = true;
+    }
+
+    /// Handles calculator input; returns `true` when the key was consumed.
+    fn handle_calculator_key(&mut self, key: KeyEvent) -> bool {
+        match key {
+            KeyEvent::Char(ch) => {
+                if ch.is_ascii_digit() {
+                    if self.calc_fresh || self.calc_display == "Hata" {
+                        self.calc_display.clear();
+                        self.calc_fresh = false;
+                    }
+                    if self.calc_display.len() < 15 {
+                        self.calc_display.push(ch);
+                    }
+                } else if ch == '.' {
+                    if self.calc_fresh || self.calc_display == "Hata" {
+                        self.calc_display = String::from("0");
+                        self.calc_fresh = false;
+                    }
+                    if !self.calc_display.contains('.') && self.calc_display.len() < 15 {
+                        self.calc_display.push('.');
+                    }
+                } else if matches!(ch, '+' | '-' | '*' | '/') {
+                    self.calc_apply_pending();
+                    self.calc_pending = Some(ch);
+                    self.calc_fresh = true;
+                } else if ch == '=' {
+                    self.calc_apply_pending();
+                    self.calc_pending = None;
+                } else if ch == 'c' || ch == 'C' {
+                    self.calc_reset();
+                } else if ch == '%' {
+                    self.calc_display = (self.calc_value() / 100).to_string();
+                    self.calc_fresh = true;
+                } else {
+                    return false;
+                }
+            }
+            KeyEvent::Enter => {
+                self.calc_apply_pending();
+                self.calc_pending = None;
+            }
+            KeyEvent::Backspace => {
+                if !self.calc_fresh {
+                    self.calc_display.pop();
+                    if self.calc_display.is_empty() || self.calc_display == "-" {
+                        self.calc_display = String::from("0");
+                        self.calc_fresh = true;
+                    }
+                }
+            }
+            KeyEvent::Escape => self.calc_reset(),
+            _ => return false,
+        }
+        self.mark_window_dirty(WindowId::Calculator);
+        true
+    }
+
+    /// Maps a click inside a calculator window to its key grid.
+    fn calc_button_at(&self, win: &Window, px: i32, py: i32) -> Option<KeyEvent> {
+        const KEYS: [[char; 4]; 5] = [
+            ['C', '<', '/', '*'],
+            ['7', '8', '9', '-'],
+            ['4', '5', '6', '+'],
+            ['1', '2', '3', '='],
+            ['0', '0', '.', '%'],
+        ];
+        let pad = 10;
+        let grid_x = win.x + pad;
+        let grid_y = win.y + TITLEBAR_H + 74;
+        let grid_w = win.w - pad * 2;
+        let grid_h = win.h - TITLEBAR_H - 74 - pad;
+        if px < grid_x || py < grid_y || px >= grid_x + grid_w || py >= grid_y + grid_h {
+            return None;
+        }
+        let cell_w = grid_w / 4;
+        let cell_h = grid_h / 5;
+        let col = ((px - grid_x) / cell_w.max(1)).clamp(0, 3) as usize;
+        let row = ((py - grid_y) / cell_h.max(1)).clamp(0, 4) as usize;
+        // The zero key spans the first two columns of the last row.
+        let ch = if row == 4 && col < 2 {
+            '0'
+        } else {
+            KEYS[row][col]
+        };
+        Some(if ch == '<' {
+            KeyEvent::Backspace
+        } else {
+            KeyEvent::Char(ch)
+        })
+    }
+
+    /// Applies a popup-menu command to the shell.
+    fn apply_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Refresh => {
+                self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+                self.push_term_line(String::from("Masaustu yenilendi"));
+                self.mark_window_dirty(WindowId::Terminal);
+            }
+            MenuAction::ViewMode(mode) => {
+                self.push_term_line(format!("Gorunum: {mode}"));
+                self.mark_window_dirty(WindowId::Files);
+            }
+            MenuAction::SortMode(mode) => {
+                self.push_term_line(format!("Siralama: {mode}"));
+                self.mark_window_dirty(WindowId::Files);
+            }
+            MenuAction::NewFolder => {
+                self.push_term_line(String::from("Yeni klasor: /esp"));
+                self.mark_window_dirty(WindowId::Files);
+            }
+            MenuAction::NewTextFile => {
+                self.open_and_focus(WindowId::Notepad);
+                self.notepad_text.clear();
+                self.notepad_filename = String::from("yeni.txt");
+                self.notepad_dirty = true;
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+            MenuAction::NewShortcut => {
+                self.push_term_line(String::from("Kisayol sihirbazi: yakin"))
+            }
+            MenuAction::Paste => {
+                self.notepad_context_open = false;
+                self.push_term_line(String::from("Yapistirildi (pano bos ise yok sayilir)"));
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+            MenuAction::PasteShortcut => {
+                self.push_term_line(String::from("Kisayol yapistirildi"));
+            }
+            MenuAction::Undo => {
+                self.notepad_text.pop();
+                self.notepad_dirty = true;
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+            MenuAction::OpenTerminal => {
+                self.open_and_focus(WindowId::Terminal);
+                self.mark_window_dirty(WindowId::Terminal);
+            }
+            MenuAction::OpenFiles => {
+                self.open_and_focus(WindowId::Files);
+                self.mark_window_dirty(WindowId::Files);
+            }
+            MenuAction::OpenNotepad => {
+                self.open_and_focus(WindowId::Notepad);
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+            MenuAction::DisplaySettings => {
+                self.settings_tab = 1;
+                self.open_and_focus(WindowId::Settings);
+                self.mark_window_dirty(WindowId::Settings);
+            }
+            MenuAction::Personalize => {
+                self.settings_tab = 1;
+                self.open_and_focus(WindowId::Settings);
+                self.mark_window_dirty(WindowId::Settings);
+            }
+            MenuAction::TaskManager => {
+                self.open_and_focus(WindowId::TaskManager);
+                self.mark_window_dirty(WindowId::TaskManager);
+            }
+            MenuAction::TaskbarSettings => {
+                self.settings_tab = 2;
+                self.open_and_focus(WindowId::Settings);
+                self.mark_window_dirty(WindowId::Settings);
+            }
+            MenuAction::ToggleStart => {
+                self.start_menu_open = !self.start_menu_open;
+                self.mark_dirty_rect(self.start_menu_bounds());
+                self.mark_dirty_rect(self.taskbar_bounds());
+            }
+        }
+        self.mark_dirty_rect(self.taskbar_center_bounds());
     }
 
     fn bring_to_front(&mut self, id: WindowId) {
@@ -1275,13 +2154,12 @@ impl DesktopState {
         canvas.blit_wallpaper_rect(&self.wallpaper, dirty);
 
         // Desktop icons on left (only redraw if dirty region overlaps).
-        let icons_rect = Rect::new(8, 12, 82, 362);
+        let icons_rect = Rect::new(8, 12, 174, 360);
         if dirty.intersects(icons_rect) {
-            self.draw_desktop_icon(canvas, 14, 18, WindowId::Terminal);
-            self.draw_desktop_icon(canvas, 14, 104, WindowId::Files);
-            self.draw_desktop_icon(canvas, 14, 190, WindowId::Notepad);
-            self.draw_desktop_icon(canvas, 14, 276, WindowId::SysInfo);
-            self.draw_desktop_icon(canvas, 14, 362, WindowId::About);
+            for (slot, id) in APP_ORDER.into_iter().enumerate() {
+                let (ix, iy) = Self::icon_origin(slot);
+                self.draw_desktop_icon(canvas, ix, iy, id);
+            }
         }
 
         // Desktop watermark above the taskbar (windows still cover it when overlapping).
@@ -1306,6 +2184,22 @@ impl DesktopState {
             }
         }
 
+        // Drag ghost for desktop icons and file rows.
+        if let Some((id, _, _, true)) = self.icon_drag {
+            let label = id.short_title();
+            let w = label.len() as i32 * GLYPH_W as i32 + 24;
+            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 22, 5, 0x1D4ED8, 230);
+            canvas.draw_text(self.mouse_x + 20, self.mouse_y + 15, label, 0xF8FAFC);
+        }
+        if let Some((index, _, _, true)) = self.file_drag
+            && let Some((name, _, _)) = self.files_rows().get(index)
+        {
+            let label: String = name.chars().take(24).collect();
+            let w = label.len() as i32 * GLYPH_W as i32 + 24;
+            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 22, 5, 0x0D9488, 230);
+            canvas.draw_text(self.mouse_x + 20, self.mouse_y + 15, &label, 0xF8FAFC);
+        }
+
         // Full-width Win11-style frosted dark glass taskbar.
         if dirty.intersects(self.taskbar_bounds()) {
             self.draw_taskbar(canvas, active_id);
@@ -1316,24 +2210,11 @@ impl DesktopState {
             self.draw_start_menu(canvas);
         }
 
-        if self.desktop_context_open || self.taskbar_context_open {
-            let mx = self.context_x.min(self.width - 180);
-            let my = self.context_y.min(self.height - TASKBAR_H - 96);
-            canvas.draw_soft_shadow(mx, my, 180, 96, 8, 2);
-            canvas.fill_rounded_rect(mx, my, 180, 96, 8, 0xF8FAFC, 255);
-            canvas.draw_rounded_outline(mx, my, 180, 96, 8, 0x94A3B8, 160);
-            if self.desktop_context_open {
-                canvas.draw_text(mx + 14, my + 18, "Terminal ac", 0x1E293B);
-                canvas.draw_text(mx + 14, my + 50, "Not Defteri ac", 0x1E293B);
-                canvas.draw_text(mx + 14, my + 82, "Masaustunu yenile", 0x1E293B);
-            } else {
-                canvas.draw_text(mx + 14, my + 18, "Gorev Yoneticisi", 0x1E293B);
-                canvas.draw_text(mx + 14, my + 50, "Start'i gizle", 0x1E293B);
-                canvas.draw_text(mx + 14, my + 82, "Gorev cubugu ayarlar", 0x1E293B);
-            }
+        if let Some(menu) = &self.context_menu {
+            menu.render(canvas);
         }
 
-        canvas.draw_cursor(self.mouse_x, self.mouse_y);
+        canvas.draw_cursor_scaled(self.mouse_x, self.mouse_y, self.cursor_scale());
         canvas.set_clip(None);
         self.compositor.present(Some(dirty));
         Some(dirty)
@@ -1394,6 +2275,59 @@ impl DesktopState {
                 canvas.draw_line_aa(x + 17, y + 8, x + 22, y + 17, 1, 0xFFFFFF, 255);
                 canvas.draw_line_aa(x + 22, y + 17, x + size - 6, y + 12, 1, 0xFFFFFF, 255);
             }
+            WindowId::Calculator => {
+                // Violet calculator: pale display strip and key grid.
+                canvas.fill_rounded_rect(x, y, size, size, r, 0x6D28D9, 245);
+                canvas.draw_rounded_outline(x, y, size, size, r, 0xDDD6FE, 200);
+                canvas.fill_rounded_rect(x + 5, y + 5, size - 10, size / 3, 2, 0xEDE9FE, 250);
+                let cell = (size - 16) / 3;
+                for row in 0..3 {
+                    for col in 0..3 {
+                        let px = x + 5 + col * (cell + 2);
+                        let py = y + 7 + size / 3 + row * (cell + 2);
+                        canvas.fill_rounded_rect(px, py, cell, cell, 1, 0xF5F3FF, 235);
+                    }
+                }
+            }
+            WindowId::Settings => {
+                // Slate gear: outer ring + hub + four cardinal teeth.
+                canvas.fill_rounded_rect(x, y, size, size, r, 0x475569, 245);
+                canvas.draw_rounded_outline(x, y, size, size, r, 0xCBD5E1, 190);
+                let cx = x + size / 2;
+                let cy = y + size / 2;
+                let tooth = (size / 6).max(3);
+                for (dx, dy) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
+                    canvas.fill_rounded_rect(
+                        cx + dx * (size / 3) - tooth / 2,
+                        cy + dy * (size / 3) - tooth / 2,
+                        tooth,
+                        tooth,
+                        1,
+                        0xCBD5E1,
+                        235,
+                    );
+                }
+                canvas.fill_circle_aa(cx, cy, size / 4, 0xCBD5E1, 235);
+                canvas.fill_circle_aa(cx, cy, size / 9, 0x475569, 255);
+            }
+            WindowId::TaskManager => {
+                // Teal performance graph with a pulse line.
+                canvas.fill_rounded_rect(x, y, size, size, r, 0x0F766E, 245);
+                canvas.draw_rounded_outline(x, y, size, size, r, 0x99F6E4, 190);
+                let base = y + size - 7;
+                for i in 0..4 {
+                    let h = 5 + ((i * 7 + size) % (size / 2));
+                    canvas.fill_rounded_rect(
+                        x + 7 + i * ((size - 14) / 4),
+                        base - h,
+                        (size - 14) / 6,
+                        h,
+                        1,
+                        0xCCFBF1,
+                        220,
+                    );
+                }
+            }
             WindowId::About => {
                 // Cobalt-azure crystal medallion with inner 4-diamond Zeld emblem.
                 canvas.fill_rounded_rect(x, y, size, size, r, 0x1D4ED8, 245);
@@ -1423,6 +2357,9 @@ impl DesktopState {
             WindowId::Terminal => "Terminal",
             WindowId::Files => "Dosyalar",
             WindowId::Notepad => "Not Defteri",
+            WindowId::Calculator => "Hesap",
+            WindowId::Settings => "Ayarlar",
+            WindowId::TaskManager => "Gorev",
             WindowId::SysInfo => "Monitor",
             WindowId::About => "Hakkinda",
         };
@@ -1438,7 +2375,7 @@ impl DesktopState {
         canvas.fill_rect_alpha(0, bar_y, self.width, 1, 0x64748B, 125);
 
         // Centered Start button + app icons.
-        let cluster_x = (self.width - 320) / 2;
+        let cluster_x = (self.width - DOCK_CLUSTER_W) / 2;
         // Windows 11-style centered app strip; no floating dock pill.
         canvas.fill_rounded_rect(cluster_x + 48, bar_y + 5, 272, 38, 8, 0x263445, 220);
         canvas.draw_rounded_outline(cluster_x + 48, bar_y + 5, 272, 38, 8, 0x46576A, 100);
@@ -1461,17 +2398,8 @@ impl DesktopState {
         canvas.fill_rect(sx, sy + 11, 9, 9, 0xE2E8F0);
         canvas.fill_rect(sx + 11, sy + 11, 9, 9, 0xE2E8F0);
 
-        for (i, id) in [
-            WindowId::Terminal,
-            WindowId::Files,
-            WindowId::Notepad,
-            WindowId::SysInfo,
-            WindowId::About,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let ax = cluster_x + 56 + (i as i32) * 52;
+        for (i, id) in APP_ORDER.into_iter().enumerate() {
+            let ax = cluster_x + 56 + (i as i32) * DOCK_SLOT_W;
             let ay = bar_y + 4;
             let win = self.windows.iter().find(|w| w.id == id);
             let is_open = win.is_some_and(|w| w.open);
@@ -1534,22 +2462,15 @@ impl DesktopState {
 
         canvas.draw_text(mx + 22, my + 64, "Sabitlenenler", 0xF8FAFC);
 
-        let all_items = [
-            (WindowId::Terminal, "Terminal"),
-            (WindowId::Files, "Dosyalar"),
-            (WindowId::Notepad, "Not Defteri"),
-            (WindowId::SysInfo, "Monitor"),
-            (WindowId::About, "Hakkinda"),
-        ];
         let query = self.start_search.to_lowercase();
-        let items: Vec<(WindowId, &str)> = all_items
+        let items: Vec<(WindowId, &str)> = APP_ORDER
             .into_iter()
+            .map(|id| (id, id.short_title()))
             .filter(|(_, label)| query.is_empty() || label.to_lowercase().contains(&query))
-            .take(4)
+            .take(8)
             .collect();
         for (i, (id, label)) in items.into_iter().enumerate() {
-            let tx = mx + 22 + (i as i32) * START_TILE_STEP;
-            let ty = my + START_TILE_Y;
+            let (tx, ty) = self.tile_origin(i as i32, mx, my);
             let hovered = self.hover == HoverTarget::StartItem(id);
             if hovered {
                 canvas.fill_rounded_rect(tx, ty, START_TILE_W, START_TILE_H, 12, 0x1E3A5F, 240);
@@ -1566,7 +2487,7 @@ impl DesktopState {
         // Divider above the power section.
         canvas.fill_rect_alpha(
             mx + 22,
-            my + START_TILE_Y + START_TILE_H + 8,
+            my + START_TILE_Y + START_TILE_ROW_STEP + START_TILE_H + 8,
             START_MENU_W - 44,
             1,
             0x334155,
@@ -1703,28 +2624,22 @@ impl DesktopState {
         let by = win.y + TITLEBAR_H + 12;
         match win.id {
             WindowId::Notepad => {
+                self.draw_tab_strip(canvas, &win, WindowId::Notepad);
+                let tab_top = win.y + TITLEBAR_H + TAB_STRIP_H;
                 canvas.fill_rounded_rect(
                     win.x + 8,
-                    win.y + TITLEBAR_H + 4,
+                    tab_top + 4,
                     win.w - 16,
-                    win.h - TITLEBAR_H - 12,
+                    win.h - TITLEBAR_H - TAB_STRIP_H - 12,
                     6,
                     0xF8FAFC,
                     255,
                 );
-                canvas.fill_rounded_rect(bx, win.y + TITLEBAR_H + 10, 64, 24, 5, 0xE2E8F0, 255);
-                canvas.draw_text(bx + 16, win.y + TITLEBAR_H + 18, "Ac", 0x1E293B);
-                canvas.fill_rounded_rect(
-                    bx + 72,
-                    win.y + TITLEBAR_H + 10,
-                    72,
-                    24,
-                    5,
-                    0x2563EB,
-                    255,
-                );
-                canvas.draw_text(bx + 84, win.y + TITLEBAR_H + 18, "Kaydet", 0xFFFFFF);
-                let mut ly = by + 30;
+                canvas.fill_rounded_rect(bx, tab_top + 10, 64, 24, 5, 0xE2E8F0, 255);
+                canvas.draw_text(bx + 16, tab_top + 18, "Ac", 0x1E293B);
+                canvas.fill_rounded_rect(bx + 72, tab_top + 10, 72, 24, 5, 0x2563EB, 255);
+                canvas.draw_text(bx + 84, tab_top + 18, "Kaydet", 0xFFFFFF);
+                let mut ly = by + TAB_STRIP_H + 30;
                 for line in self.notepad_text.lines().take(14) {
                     canvas.draw_text(bx + 4, ly, line, 0x1E293B);
                     ly += 18;
@@ -1735,7 +2650,14 @@ impl DesktopState {
                     if low < high {
                         let selected = &self.notepad_text[low..high];
                         let width = (selected.len() as i32 * GLYPH_W as i32).min(win.w - 24);
-                        canvas.fill_rect_alpha(bx + 4, by, width, 8, 0x2563EB, 110);
+                        canvas.fill_rect_alpha(
+                            bx + 4,
+                            by + TAB_STRIP_H + 30,
+                            width,
+                            8,
+                            0x2563EB,
+                            110,
+                        );
                     }
                 }
                 canvas.draw_text(
@@ -1760,8 +2682,9 @@ impl DesktopState {
                 }
             }
             WindowId::Files => {
-                let cy = win.y + TITLEBAR_H + 6;
-                let content_h = win.h - TITLEBAR_H - 14;
+                self.draw_tab_strip(canvas, &win, WindowId::Files);
+                let cy = win.y + TITLEBAR_H + TAB_STRIP_H + 6;
+                let content_h = win.h - TITLEBAR_H - TAB_STRIP_H - 14;
                 canvas.fill_rounded_rect(
                     win.x + 8,
                     cy,
@@ -1850,19 +2773,21 @@ impl DesktopState {
                 canvas.draw_text(lx, win.y + win.h - 20, &footer, 0x64748B);
             }
             WindowId::Terminal => {
+                self.draw_tab_strip(canvas, &win, WindowId::Terminal);
                 canvas.fill_rounded_rect(
                     win.x + 6,
-                    win.y + TITLEBAR_H + 4,
+                    win.y + TITLEBAR_H + TAB_STRIP_H + 4,
                     win.w - 12,
-                    win.h - TITLEBAR_H - 10,
+                    win.h - TITLEBAR_H - TAB_STRIP_H - 10,
                     8,
                     0x060A13,
                     240,
                 );
                 let line_step = (GLYPH_H + 7) as i32;
-                let max_visible = ((win.h - TITLEBAR_H - 38) / line_step).max(1) as usize;
+                let max_visible =
+                    ((win.h - TITLEBAR_H - TAB_STRIP_H - 38) / line_step).max(1) as usize;
                 let start = self.term_lines.len().saturating_sub(max_visible);
-                let mut ly = by;
+                let mut ly = by + TAB_STRIP_H;
                 for line in &self.term_lines[start..] {
                     let color = if line.starts_with("zeld>") {
                         0x38BDF8
@@ -1945,6 +2870,253 @@ impl DesktopState {
                 ];
                 for (i, row) in rows.iter().enumerate() {
                     canvas.draw_text(bx, by + 74 + (i as i32) * 21, row, 0xCBD5E1);
+                }
+            }
+            WindowId::Calculator => {
+                canvas.fill_rounded_rect(
+                    win.x + 6,
+                    win.y + TITLEBAR_H + 4,
+                    win.w - 12,
+                    win.h - TITLEBAR_H - 12,
+                    8,
+                    0x0B1220,
+                    244,
+                );
+                let pad = 10;
+                let display = Rect::new(win.x + pad, win.y + TITLEBAR_H + 10, win.w - pad * 2, 56);
+                canvas.fill_rounded_rect(
+                    display.x, display.y, display.w, display.h, 6, 0x111C33, 250,
+                );
+                canvas.draw_rounded_outline(
+                    display.x, display.y, display.w, display.h, 6, 0x1F3352, 200,
+                );
+                let text_w = self.calc_display.chars().count() as i32 * GLYPH_W as i32;
+                canvas.draw_text(
+                    display.x + display.w - text_w - 10,
+                    display.y + 20,
+                    &self.calc_display,
+                    0xE2F3FF,
+                );
+                if let Some(op) = self.calc_pending {
+                    canvas.draw_text(display.x + 10, display.y + 8, &op.to_string(), 0x38BDF8);
+                }
+
+                let grid = Rect::new(
+                    win.x + pad,
+                    win.y + TITLEBAR_H + 74,
+                    win.w - pad * 2,
+                    win.h - TITLEBAR_H - 74 - pad,
+                );
+                let cell_w = grid.w / 4;
+                let cell_h = grid.h / 5;
+                let keys = [
+                    ["C", "<", "/", "*"],
+                    ["7", "8", "9", "-"],
+                    ["4", "5", "6", "+"],
+                    ["1", "2", "3", "="],
+                    ["0", "", ".", "%"],
+                ];
+                for (row, line) in keys.iter().enumerate() {
+                    for (col, label) in line.iter().enumerate() {
+                        if label.is_empty() {
+                            continue;
+                        }
+                        let x = grid.x + col as i32 * cell_w + 2;
+                        let y = grid.y + row as i32 * cell_h + 2;
+                        let w = if row == 4 && col == 0 {
+                            cell_w * 2 - 4
+                        } else {
+                            cell_w - 4
+                        };
+                        let accent = matches!(*label, "=" | "/" | "*" | "-" | "+");
+                        let bg = if accent {
+                            0x1D4ED8
+                        } else if *label == "C" {
+                            0xB91C1C
+                        } else {
+                            0x1E293B
+                        };
+                        canvas.fill_rounded_rect(x, y, w, cell_h - 4, 5, bg, 240);
+                        let lx = x + (w - label.len() as i32 * GLYPH_W as i32) / 2;
+                        let ly = y + (cell_h - 4 - GLYPH_H as i32) / 2;
+                        canvas.draw_text(lx, ly, label, 0xF8FAFC);
+                    }
+                }
+            }
+            WindowId::Settings => {
+                canvas.fill_rounded_rect(
+                    win.x + 8,
+                    win.y + TITLEBAR_H + 4,
+                    win.w - 16,
+                    win.h - TITLEBAR_H - 12,
+                    8,
+                    0xF8FAFC,
+                    252,
+                );
+                let tabs = ["Sistem", "Gorunum", "Gorev Cubugu"];
+                let tab_w = (win.w - 28) / 3;
+                for (i, title) in tabs.iter().enumerate() {
+                    let tx = win.x + 14 + i as i32 * tab_w;
+                    let selected = self.settings_tab == i;
+                    let bg = if selected { 0x2563EB } else { 0xE2E8F0 };
+                    let fg = if selected { 0xF8FAFC } else { 0x334155 };
+                    canvas.fill_rounded_rect(tx, win.y + TITLEBAR_H + 8, tab_w - 4, 26, 5, bg, 240);
+                    canvas.draw_text(tx + 10, win.y + TITLEBAR_H + 17, title, fg);
+                }
+
+                let mut ly = win.y + TITLEBAR_H + 52;
+                let rows: [&str; 5] = match self.settings_tab {
+                    0 => [
+                        "Zeld OS 0.2 Bloom",
+                        "Cekirdek : Rust no_std (monolitik)",
+                        "Bellek   : 4 KiB sayfa, W^X",
+                        "Grafik   : GOP framebuffer",
+                        "Girdi    : PS/2 + IntelliMouse",
+                    ],
+                    1 => [
+                        "Tema      : Aurora Bloom (koyu)",
+                        "Vurgu     : Sky 500",
+                        "Pencere   : Yuvarlatilmis 12 px",
+                        "Yazi      : 8x8 bitmap (olcek 1)",
+                        "Animasyon : Dirty-rect compositor",
+                    ],
+                    _ => [
+                        "Konum     : Alt, ortalanmis",
+                        "Yukseklik : 48 px cam panel",
+                        "Simgeler  : 8 uygulama",
+                        "Tiklama   : Tek tik odak, cift tik ac",
+                        "Sag tik   : Win11 baglam menusu",
+                    ],
+                };
+                for (i, row) in rows.iter().enumerate() {
+                    if i % 2 == 0 {
+                        canvas.fill_rounded_rect(
+                            win.x + 14,
+                            ly - 5,
+                            win.w - 28,
+                            24,
+                            4,
+                            0xEEF2F7,
+                            255,
+                        );
+                    }
+                    canvas.draw_text(win.x + 24, ly, row, 0x1E293B);
+                    ly += 28;
+                }
+                canvas.draw_text(
+                    win.x + 14,
+                    win.y + win.h - 22,
+                    "Ayarlar  -  degisiklikler aninda uygulanir",
+                    0x64748B,
+                );
+            }
+            WindowId::TaskManager => {
+                canvas.fill_rounded_rect(
+                    win.x + 8,
+                    win.y + TITLEBAR_H + 4,
+                    win.w - 16,
+                    win.h - TITLEBAR_H - 12,
+                    8,
+                    0x0A1220,
+                    246,
+                );
+                let tabs = ["Surecler", "Performans"];
+                let tab_w = (win.w - 28) / 2;
+                for (i, title) in tabs.iter().enumerate() {
+                    let tx = win.x + 14 + i as i32 * tab_w;
+                    let selected = self.task_tab == i;
+                    let bg = if selected { 0x0D9488 } else { 0x1E293B };
+                    let fg = if selected { 0xF8FAFC } else { 0x94A3B8 };
+                    canvas.fill_rounded_rect(tx, win.y + TITLEBAR_H + 8, tab_w - 4, 26, 5, bg, 240);
+                    canvas.draw_text(tx + 10, win.y + TITLEBAR_H + 17, title, fg);
+                }
+
+                if self.task_tab == 0 {
+                    let rows: [(&str, i32, u32); 6] = [
+                        ("zeld-kernel", 12, 0x38BDF8),
+                        ("compositor", 7, 0x14B8A6),
+                        ("ps2-input", 3, 0xA78BFA),
+                        ("vfs-daemon", 2, 0xF59E0B),
+                        ("ring3-shell", 6, 0x4ADE80),
+                        ("idle", 70, 0x64748B),
+                    ];
+                    let mut ly = win.y + TITLEBAR_H + 46;
+                    canvas.draw_text(win.x + 22, ly, "Surec", 0x7DD3FC);
+                    canvas.draw_text(win.x + win.w - 90, ly, "CPU %", 0x7DD3FC);
+                    ly += 20;
+                    for (name, cpu, color) in rows {
+                        canvas.fill_rounded_rect(
+                            win.x + 16,
+                            ly - 4,
+                            win.w - 32,
+                            22,
+                            4,
+                            0x111C33,
+                            235,
+                        );
+                        canvas.draw_text(win.x + 22, ly + 1, name, 0xE2E8F0);
+                        canvas.draw_text(win.x + win.w - 90, ly + 1, &format!("{cpu}"), 0xCBD5E1);
+                        canvas.fill_rounded_rect(
+                            win.x + win.w - 60,
+                            ly + 3,
+                            (cpu * 40 / 100).max(2),
+                            8,
+                            4,
+                            color,
+                            240,
+                        );
+                        ly += 30;
+                    }
+                } else {
+                    let used_ram = self
+                        .snapshot
+                        .total_ram_mib
+                        .saturating_sub(self.snapshot.free_ram_mib);
+                    let ram_pct = (used_ram * 100)
+                        .checked_div(self.snapshot.total_ram_mib)
+                        .unwrap_or(0)
+                        .min(100) as i32;
+                    canvas.draw_text(
+                        win.x + 22,
+                        win.y + TITLEBAR_H + 48,
+                        &format!(
+                            "CPU  : {}/{} cekirdek",
+                            self.snapshot.online_cpus, self.snapshot.online_cpus
+                        ),
+                        0xE2E8F0,
+                    );
+                    let bar_w = win.w - 44;
+                    canvas.draw_text(
+                        win.x + 22,
+                        win.y + TITLEBAR_H + 72,
+                        &format!(
+                            "RAM  : {used_ram}/{} MiB  (%{ram_pct})",
+                            self.snapshot.total_ram_mib
+                        ),
+                        0xE2E8F0,
+                    );
+                    self.draw_progress_bar(
+                        canvas,
+                        Rect::new(win.x + 22, win.y + TITLEBAR_H + 88, bar_w, 12),
+                        ram_pct,
+                        0x38BDF8,
+                    );
+                    let history: [i32; 14] =
+                        [22, 34, 28, 41, 37, 52, 44, 61, 55, 48, 39, 33, 27, 24];
+                    let base = win.y + win.h - 24;
+                    let step = bar_w / history.len() as i32;
+                    for (i, value) in history.iter().enumerate() {
+                        let h = (value * (win.h - TITLEBAR_H - 130) / 100).max(4);
+                        canvas.fill_rounded_rect(
+                            win.x + 22 + i as i32 * step,
+                            base - h,
+                            (step - 3).max(2),
+                            h,
+                            2,
+                            0x14B8A6,
+                            220,
+                        );
+                    }
                 }
             }
             WindowId::About => {
@@ -2053,6 +3225,7 @@ mod tests {
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         desktop.handle_mouse(MouseEvent {
             dx: 36,
@@ -2060,6 +3233,7 @@ mod tests {
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         let moved = *desktop
             .windows
@@ -2077,6 +3251,7 @@ mod tests {
             left: false,
             right: false,
             middle: false,
+            wheel: 0,
         });
         desktop.mouse_x = moved.x + moved.w - 40;
         desktop.mouse_y = moved.y + TITLEBAR_H / 2;
@@ -2086,6 +3261,7 @@ mod tests {
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         assert!(!desktop.is_visible(WindowId::Terminal));
     }
@@ -2114,7 +3290,7 @@ mod tests {
     fn start_search_finds_notepad() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
         let bar_y = 600 - TASKBAR_H;
-        let cluster_x = (800 - 320) / 2;
+        let cluster_x = (800 - DOCK_CLUSTER_W) / 2;
         desktop.mouse_x = cluster_x + 20;
         desktop.mouse_y = bar_y + 20;
         desktop.handle_mouse(MouseEvent {
@@ -2123,6 +3299,7 @@ mod tests {
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         assert!(desktop.start_menu_open);
         for ch in "not".chars() {
@@ -2159,7 +3336,7 @@ mod tests {
         assert!(!desktop.start_menu_open);
 
         // Click centered Start button in taskbar.
-        let cluster_x = (800 - 320) / 2;
+        let cluster_x = (800 - DOCK_CLUSTER_W) / 2;
         let bar_y = 600 - TASKBAR_H;
         desktop.mouse_x = cluster_x + 20;
         desktop.mouse_y = bar_y + 20;
@@ -2169,27 +3346,30 @@ mod tests {
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         assert!(desktop.start_menu_open);
 
-        // Release, then click "Hakkinda" tile (index 4).
+        // Release, then click the "Hakkinda" tile (last slot, second row).
         desktop.handle_mouse(MouseEvent {
             dx: 0,
             dy: 0,
             left: false,
             right: false,
             middle: false,
+            wheel: 0,
         });
         let mx = (800 - START_MENU_W) / 2;
         let my = bar_y - START_MENU_H - 10;
-        desktop.mouse_x = mx + 22 + 4 * START_TILE_STEP + START_TILE_W / 2;
-        desktop.mouse_y = my + START_TILE_Y + START_TILE_H / 2;
+        desktop.mouse_x = mx + 22 + 3 * START_TILE_STEP + START_TILE_W / 2;
+        desktop.mouse_y = my + START_TILE_Y + START_TILE_ROW_STEP + START_TILE_H / 2;
         desktop.handle_mouse(MouseEvent {
             dx: 0,
             dy: 0,
             left: true,
             right: false,
             middle: false,
+            wheel: 0,
         });
         assert!(!desktop.start_menu_open);
         assert!(desktop.is_visible(WindowId::About));
@@ -2204,6 +3384,7 @@ mod tests {
             left,
             right: false,
             middle: false,
+            wheel: 0,
         });
     }
 
@@ -2217,6 +3398,7 @@ mod tests {
             left: false,
             right: false,
             middle: false,
+            wheel: 0,
         });
         let mut canvas = Canvas::new(800, 600);
         let dirty = desktop.render_dirty(&mut canvas).expect("cursor repaint");
@@ -2231,7 +3413,7 @@ mod tests {
     #[test]
     fn start_menu_power_buttons_request_restart_and_shutdown() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
-        let cluster_x = (800 - 320) / 2;
+        let cluster_x = (800 - DOCK_CLUSTER_W) / 2;
         let bar_y = 600 - TASKBAR_H;
         let mx = (800 - START_MENU_W) / 2;
         let my = bar_y - START_MENU_H - 10;
@@ -2249,5 +3431,76 @@ mod tests {
             assert_eq!(desktop.take_power_action(), Some(expected));
             assert_eq!(desktop.take_power_action(), None);
         }
+    }
+
+    #[test]
+    fn ctrl_t_opens_and_ctrl_w_closes_tabs() {
+        let mut desktop = DesktopState::new(1280, 720, test_snapshot());
+        desktop.open_and_focus(WindowId::Terminal);
+        desktop.bring_to_front(WindowId::Terminal);
+        assert_eq!(desktop.term_tabs.len(), 1);
+        desktop.handle_key(KeyEvent::Ctrl('t'));
+        assert_eq!(desktop.term_tabs.len(), 2);
+        assert_eq!(desktop.term_active, 1);
+        desktop.handle_key(KeyEvent::Ctrl('\t'));
+        assert_eq!(desktop.term_active, 0);
+        desktop.handle_key(KeyEvent::Ctrl('w'));
+        assert_eq!(desktop.term_tabs.len(), 1);
+        // The final tab is sticky.
+        desktop.handle_key(KeyEvent::Ctrl('w'));
+        assert_eq!(desktop.term_tabs.len(), 1);
+        assert_eq!(desktop.term_active, 0);
+    }
+
+    #[test]
+    fn notepad_tabs_keep_independent_buffers() {
+        let mut desktop = DesktopState::new(1280, 720, test_snapshot());
+        desktop.open_and_focus(WindowId::Notepad);
+        desktop.notepad_text = String::from("tab one");
+        desktop.notepad_dirty = true;
+        desktop.add_tab(WindowId::Notepad);
+        assert_eq!(desktop.notepad_text, "");
+        desktop.notepad_text = String::from("tab two");
+        desktop.set_active_tab(WindowId::Notepad, 0);
+        assert_eq!(desktop.notepad_text, "tab one");
+        assert!(desktop.notepad_dirty);
+        desktop.set_active_tab(WindowId::Notepad, 1);
+        assert_eq!(desktop.notepad_text, "tab two");
+    }
+
+    #[test]
+    fn middle_click_closes_tab_under_cursor() {
+        let mut desktop = DesktopState::new(1280, 720, test_snapshot());
+        desktop.open_and_focus(WindowId::Files);
+        desktop.add_tab(WindowId::Files);
+        assert_eq!(desktop.files_tabs.len(), 2);
+        let win = *desktop
+            .windows
+            .iter()
+            .find(|w| w.id == WindowId::Files)
+            .unwrap();
+        let tab = desktop.tab_rect(&win, 0);
+        desktop.middle_click_tab(tab.x + 10, tab.y + tab.h / 2);
+        assert_eq!(desktop.files_tabs.len(), 1);
+    }
+
+    #[test]
+    fn right_click_opens_win11_menu_and_escape_closes() {
+        let mut desktop = DesktopState::new(1280, 720, test_snapshot());
+        desktop.dirty_rect = None;
+        desktop.mouse_x = 400;
+        desktop.mouse_y = 200;
+        desktop.handle_mouse(MouseEvent {
+            dx: 0,
+            dy: 0,
+            left: false,
+            right: true,
+            middle: false,
+            wheel: 0,
+        });
+        assert!(desktop.context_menu.is_some());
+        assert!(desktop.is_dirty());
+        desktop.handle_key(KeyEvent::Escape);
+        assert!(desktop.context_menu.is_none());
     }
 }

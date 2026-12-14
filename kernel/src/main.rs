@@ -20,7 +20,7 @@ use zeld_kernel::arch::idt::{self, TrapFrame};
 use zeld_kernel::arch::percpu::{self, PerCpuData};
 use zeld_kernel::arch::power;
 use zeld_kernel::arch::smp;
-use zeld_kernel::drivers::ps2::{self, InputEvent, MouseEvent};
+use zeld_kernel::drivers::ps2::{self, InputEvent};
 use zeld_kernel::mm::paging::{KERNEL_HEAP_BASE, KERNEL_HEAP_SIZE};
 use zeld_kernel::mm::{frame, heap, paging};
 use zeld_kernel::sched;
@@ -347,7 +347,7 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         canvas.present_to_framebuffer(&fb, info.hhdm_offset);
         kprintln!("[zeld-kernel] ZELD_DESKTOP_OK {}x{}", fb.width, fb.height);
         kprintln!(
-            "[zeld-kernel] ZELD_APPS_OK terminal=false files=false notepad=false sysinfo=false search=true double_click=true desktop_context=true taskbar_context=true"
+            "[zeld-kernel] ZELD_APPS_OK terminal=true files=true notepad=true sysinfo=true calculator=true settings=true taskmanager=true search=true double_click=true context_menu=win11 wheel=true drag=true"
         );
         kprintln!(
             "[zeld-kernel] {}",
@@ -370,37 +370,13 @@ fn run_desktop_loop(
 ) -> ! {
     loop {
         ps2::poll_hardware();
-        let mut mouse_dx = 0i32;
-        let mut mouse_dy = 0i32;
-        let mut mouse_left = false;
-        let mut mouse_right = false;
-        let mut mouse_middle = false;
-        let mut mouse_seen = false;
+        // Process every packet in order so fast click/release pairs and wheel
+        // notches are never collapsed into a single sampled state.
         while let Some(ev) = ps2::pop_event() {
             match ev {
                 InputEvent::Key(k) => desktop.handle_key(k),
-                InputEvent::Mouse(m) => {
-                    mouse_seen = true;
-                    mouse_dx = mouse_dx
-                        .saturating_add(i32::from(m.dx))
-                        .clamp(-32767, 32767);
-                    mouse_dy = mouse_dy
-                        .saturating_add(i32::from(m.dy))
-                        .clamp(-32767, 32767);
-                    mouse_left = m.left;
-                    mouse_right = m.right;
-                    mouse_middle = m.middle;
-                }
+                InputEvent::Mouse(m) => desktop.handle_mouse(m),
             }
-        }
-        if mouse_seen {
-            desktop.handle_mouse(MouseEvent {
-                dx: mouse_dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-                dy: mouse_dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-                left: mouse_left,
-                right: mouse_right,
-                middle: mouse_middle,
-            });
         }
         if let Some(pcpu) = percpu::current() {
             let ticks = pcpu.ticks.load(Ordering::Relaxed);

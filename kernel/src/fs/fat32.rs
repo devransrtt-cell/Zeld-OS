@@ -415,6 +415,51 @@ impl Fat32Volume {
         })
     }
 
+    /// Creates an empty root directory with `.`/`..` entries.
+    pub fn create_root_dir(&self, name: [u8; 11]) -> Result<DirEntry, FsError> {
+        let cluster_size = self.sectors_per_cluster as usize * SECTOR_SIZE;
+        let cluster = self.find_free_cluster(2)?;
+        self.set_fat_entry(cluster, 0x0FFF_FFFF)?;
+
+        let mut buffer = vec![0u8; cluster_size];
+        // "." entry points at the new directory itself.
+        buffer[0..11].copy_from_slice(b".          ");
+        buffer[11] = 0x10;
+        buffer[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        buffer[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+        // ".." entry points at the root cluster.
+        buffer[32..43].copy_from_slice(b"..         ");
+        buffer[43] = 0x10;
+        buffer[52..54].copy_from_slice(&((self.root_cluster >> 16) as u16).to_le_bytes());
+        buffer[58..60].copy_from_slice(&((self.root_cluster & 0xFFFF) as u16).to_le_bytes());
+        self.write_cluster_bytes(cluster, &buffer)?;
+
+        let mut root = vec![0u8; cluster_size];
+        self.read_cluster(self.root_cluster, &mut root)?;
+        let mut slot = None;
+        let mut off = 0;
+        while off + 32 <= root.len() {
+            if root[off] == 0 || root[off] == 0xE5 {
+                slot = Some(off);
+                break;
+            }
+            off += 32;
+        }
+        let off = slot.ok_or(FsError::Truncated)?;
+        root[off..off + 32].fill(0);
+        root[off..off + 11].copy_from_slice(&name);
+        root[off + 11] = 0x10;
+        root[off + 20..off + 22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        root[off + 26..off + 28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+        self.write_cluster_bytes(self.root_cluster, &root)?;
+
+        Ok(DirEntry {
+            cluster,
+            size: 0,
+            is_dir: true,
+        })
+    }
+
     /// Deletes a root directory entry and frees its cluster chain.
     pub fn delete_root_file(&self, name: &str) -> Result<(), FsError> {
         let cluster_size = self.sectors_per_cluster as usize * SECTOR_SIZE;
@@ -445,6 +490,26 @@ impl Fat32Volume {
                         return Err(FsError::Loop);
                     }
                 }
+                return Ok(());
+            }
+            off += 32;
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// Renames a root directory entry (8.3 name, no data movement).
+    pub fn rename_root_file(&self, old: &str, new: [u8; 11]) -> Result<(), FsError> {
+        let cluster_size = self.sectors_per_cluster as usize * SECTOR_SIZE;
+        let mut root = vec![0u8; cluster_size];
+        self.read_cluster(self.root_cluster, &mut root)?;
+        let mut off = 0;
+        while off + 32 <= root.len() {
+            if root[off] == 0 {
+                return Err(FsError::NotFound);
+            }
+            if entry_name(&root[off..off + 32]).is_some_and(|n| n.eq_ignore_ascii_case(old)) {
+                root[off..off + 11].copy_from_slice(&new);
+                self.write_cluster_bytes(self.root_cluster, &root)?;
                 return Ok(());
             }
             off += 32;
