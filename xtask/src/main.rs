@@ -726,13 +726,16 @@ fn cmd_vbox_run(root: &Path, release: bool) -> Result<(), String> {
 
 fn cmd_vbox_test(root: &Path, release: bool) -> Result<(), String> {
     let serial_log = root.join("target").join("vbox-test-serial.log");
-    let (vbox, _vdi) = prepare_vbox_vm(root, release, "ZeldTest", &serial_log)?;
+    let (vbox, vdi) = prepare_vbox_vm(root, release, "ZeldTest", &serial_log)?;
 
     println!(
         "[xtask] Starting headless VirtualBox UEFI boot test (timeout: {}s)",
         VBOX_TIMEOUT.as_secs()
     );
-    run_vbox(&vbox, &["startvm", "ZeldTest", "--type", "headless"])?;
+    if let Err(err) = run_vbox(&vbox, &["startvm", "ZeldTest", "--type", "headless"]) {
+        cleanup_vbox_vm(&vbox, "ZeldTest", &vdi);
+        return Err(err);
+    }
 
     let mut matcher = KernelOkMatcher::new(QEMU_SMP_CPUS);
     let mut read_offset = 0usize;
@@ -748,6 +751,9 @@ fn cmd_vbox_test(root: &Path, release: bool) -> Result<(), String> {
             captured.push_str(&String::from_utf8_lossy(chunk));
             if matcher.push(chunk) {
                 run_vbox_ignore(&vbox, &["controlvm", "ZeldTest", "poweroff"]);
+                // Leave no registered VM or stale media UUID behind for the
+                // next run to trip over.
+                cleanup_vbox_vm(&vbox, "ZeldTest", &vdi);
                 println!("[xtask] vbox-test PASSED: observed `{SERIAL_MARKER}` on COM1");
                 println!("--- COM1 serial ---\n{captured}");
                 return Ok(());
@@ -756,6 +762,7 @@ fn cmd_vbox_test(root: &Path, release: bool) -> Result<(), String> {
 
         if Instant::now() >= deadline {
             run_vbox_ignore(&vbox, &["controlvm", "ZeldTest", "poweroff"]);
+            cleanup_vbox_vm(&vbox, "ZeldTest", &vdi);
             return Err(format!(
                 "timed out after {}s waiting for `{SERIAL_MARKER}` on VirtualBox COM1.\n--- serial ---\n{captured}",
                 VBOX_TIMEOUT.as_secs()
