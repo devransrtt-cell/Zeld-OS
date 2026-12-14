@@ -34,14 +34,14 @@ const MAX_TERM_LINES: usize = 13;
 const CURSOR_W: i32 = 14;
 const CURSOR_H: i32 = 18;
 const SHADOW_PAD: i32 = 8;
-const FILES_W: i32 = 486;
-const FILES_H: i32 = 322;
-const FILES_SIDEBAR_W: i32 = 116;
-const FILES_HEADER_H: i32 = 28;
-const FILES_ROW_H: i32 = 21;
-const FILES_SIDEBAR_ROW_H: i32 = 26;
-const TAB_STRIP_H: i32 = 26;
-const TAB_W: i32 = 124;
+const FILES_W: i32 = 680;
+const FILES_H: i32 = 430;
+const FILES_SIDEBAR_W: i32 = 150;
+const FILES_HEADER_H: i32 = 34;
+const FILES_ROW_H: i32 = 30;
+const FILES_SIDEBAR_ROW_H: i32 = 34;
+const TAB_STRIP_H: i32 = 30;
+const TAB_W: i32 = 170;
 const TAB_GAP: i32 = 3;
 const DRAG_THRESHOLD: i32 = 3;
 const DOUBLE_CLICK_TICKS: u64 = 40;
@@ -107,8 +107,6 @@ const APP_ORDER: [WindowId; 8] = [
 
 const DOCK_SLOT_W: i32 = 52;
 const DOCK_CLUSTER_W: i32 = 56 + APP_ORDER.len() as i32 * DOCK_SLOT_W;
-const ICON_COL_W: i32 = 84;
-const ICON_ROW_H: i32 = 86;
 
 impl WindowId {
     const fn title(self) -> &'static str {
@@ -245,6 +243,10 @@ pub struct DesktopState {
     files_active: usize,
     notepad_tabs: Vec<(String, String, bool)>,
     notepad_active: usize,
+    icon_scale: i32,
+    icon_positions: [(i32, i32); APP_ORDER.len()],
+    files_sort: u8,
+    last_file_click: Option<(usize, u64)>,
     uptime_secs: u64,
     dirty_rect: Option<Rect>,
     tick_now: u64,
@@ -256,12 +258,50 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
-    /// Top-left corner of desktop icon `slot` in the two-column grid.
+    /// Current desktop-icon cell size `(width, height)` for the active scale.
     #[must_use]
-    const fn icon_origin(slot: usize) -> (i32, i32) {
+    fn icon_cell(&self) -> (i32, i32) {
+        if self.icon_scale >= 2 {
+            (150, 116)
+        } else {
+            (92, 70)
+        }
+    }
+
+    /// Top-left corner of desktop icon `slot`; honours drag-repositioning.
+    #[must_use]
+    fn icon_origin(&self, slot: usize) -> (i32, i32) {
+        self.icon_positions
+            .get(slot)
+            .copied()
+            .unwrap_or_else(|| self.default_icon_pos(slot))
+    }
+
+    /// Grid position for `slot` at the active icon scale (two columns).
+    #[must_use]
+    fn default_icon_pos(&self, slot: usize) -> (i32, i32) {
+        let (cell_w, cell_h) = self.icon_cell();
         let col = (slot / 4) as i32;
         let row = (slot % 4) as i32;
-        (14 + col * ICON_COL_W, 18 + row * ICON_ROW_H)
+        (14 + col * (cell_w + 12), 16 + row * (cell_h + 10))
+    }
+
+    /// Snaps every desktop icon back onto the grid.
+    fn arrange_icons(&mut self) {
+        for slot in 0..APP_ORDER.len() {
+            self.icon_positions[slot] = self.default_icon_pos(slot);
+        }
+        self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
+    }
+
+    /// Switches the desktop between large (2) and small (1) icons.
+    fn set_icon_scale(&mut self, scale: i32) {
+        let scale = if scale >= 2 { 2 } else { 1 };
+        if self.icon_scale != scale {
+            self.icon_scale = scale;
+            self.arrange_icons();
+        }
+        self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
     }
 
     /// Creates the modern desktop layout scaled cleanly for `width x height` (800x600+).
@@ -398,7 +438,7 @@ impl DesktopState {
             last_click_y: -1000,
             start_search: String::new(),
             files_esp_entries: Vec::new(),
-            files_section: 0,
+            files_section: 1,
             files_selected: 0,
             calc_display: String::from("0"),
             calc_acc: 0,
@@ -408,7 +448,7 @@ impl DesktopState {
             task_tab: 0,
             term_tabs: vec![String::from("Terminal 1")],
             term_active: 0,
-            files_tabs: vec![String::from("Ana Dizin")],
+            files_tabs: vec![String::from("ESP (/esp)")],
             files_active: 0,
             notepad_tabs: vec![(
                 "notlar.txt".to_owned(),
@@ -416,6 +456,19 @@ impl DesktopState {
                 false,
             )],
             notepad_active: 0,
+            icon_scale: 2,
+            icon_positions: [
+                (14, 16),
+                (176, 16),
+                (14, 142),
+                (176, 142),
+                (14, 268),
+                (176, 268),
+                (14, 394),
+                (176, 394),
+            ],
+            files_sort: 0,
+            last_file_click: None,
             uptime_secs: 0,
             dirty_rect: Some(Rect::new(0, 0, w, h)),
             tick_now: 0,
@@ -705,6 +758,14 @@ impl DesktopState {
             // repaint is intentionally avoided: software blotting 1280x720 is the
             // cause of low mouse-motion FPS and visible packet-jitter tails.
             self.mark_dirty_rect(old_cursor.union(new_cursor));
+            let drag_ghost = matches!(self.file_drag, Some((_, _, _, true)))
+                || matches!(self.icon_drag, Some((_, _, _, true)));
+            if drag_ghost {
+                // The label chip follows the pointer; erase its previous spot too.
+                let ghost = Rect::new(old_cursor.x - 12, old_cursor.y - 12, 380, 90);
+                let ghost_new = Rect::new(new_x - 12, new_y - 12, 380, 90);
+                self.mark_dirty_rect(ghost.union(ghost_new));
+            }
         }
 
         if moved && let Some(menu) = &mut self.context_menu {
@@ -801,7 +862,11 @@ impl DesktopState {
                     self.mouse_y - 190,
                 )
             } else {
-                (desktop_menu(false, false), self.mouse_x, self.mouse_y)
+                (
+                    desktop_menu(self.icon_scale, self.files_sort),
+                    self.mouse_x,
+                    self.mouse_y,
+                )
             };
             let mut state = MenuState::new(menu, x, y);
             state.clamp_to(self.width, self.height);
@@ -874,7 +939,7 @@ impl DesktopState {
             {
                 let bx = win.x + 14;
                 let top = win.y + TITLEBAR_H + TAB_STRIP_H + 10;
-                if (bx..bx + 64).contains(&self.mouse_x) && (top..top + 24).contains(&self.mouse_y)
+                if (bx..bx + 76).contains(&self.mouse_x) && (top..top + 24).contains(&self.mouse_y)
                 {
                     if let Err(err) = self.open_notepad_from_fat32() {
                         self.push_term_line(err.to_owned());
@@ -884,7 +949,7 @@ impl DesktopState {
                     self.mark_window_dirty(WindowId::Notepad);
                     return;
                 }
-                if (bx + 72..bx + 144).contains(&self.mouse_x)
+                if (bx + 84..bx + 200).contains(&self.mouse_x)
                     && (top..top + 24).contains(&self.mouse_y)
                 {
                     if let Err(err) = self.save_notepad_to_fat32() {
@@ -1042,9 +1107,10 @@ impl DesktopState {
                 };
             }
         }
+        let (cell_w, cell_h) = self.icon_cell();
         for (slot, id) in APP_ORDER.into_iter().enumerate() {
-            let (ix, iy) = Self::icon_origin(slot);
-            if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
+            let (ix, iy) = self.icon_origin(slot);
+            if (ix..ix + cell_w).contains(&px) && (iy..iy + cell_h).contains(&py) {
                 return ClickTarget::DesktopIcon(id);
             }
         }
@@ -1099,9 +1165,10 @@ impl DesktopState {
             }
         }
 
+        let (cell_w, cell_h) = self.icon_cell();
         for (slot, id) in APP_ORDER.into_iter().enumerate() {
-            let (ix, iy) = Self::icon_origin(slot);
-            if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
+            let (ix, iy) = self.icon_origin(slot);
+            if (ix..ix + cell_w).contains(&px) && (iy..iy + cell_h).contains(&py) {
                 return HoverTarget::DesktopIcon(id);
             }
         }
@@ -1161,6 +1228,8 @@ impl DesktopState {
                 if (ry..ry + FILES_SIDEBAR_ROW_H).contains(&py) {
                     self.files_section = slot;
                     self.files_selected = 0;
+                    self.last_file_click = None;
+                    self.mark_window_dirty(WindowId::Files);
                     return;
                 }
             }
@@ -1169,13 +1238,35 @@ impl DesktopState {
         let lx = wx + 8 + FILES_SIDEBAR_W + 8;
         let rows_y = cy + FILES_HEADER_H + 6;
         let count = self.files_rows().len();
-        if (lx..wx + ww - 8).contains(&px) {
-            for index in 0..count {
-                let ry = rows_y + index as i32 * FILES_ROW_H;
-                if (ry..ry + FILES_ROW_H).contains(&py) {
-                    self.files_selected = index;
-                    return;
+        if !(lx..wx + ww - 8).contains(&px) {
+            return;
+        }
+        for index in 0..count {
+            let ry = rows_y + index as i32 * FILES_ROW_H;
+            if (ry..ry + FILES_ROW_H).contains(&py) {
+                self.files_selected = index;
+                let now = self.tick_now;
+                let double = matches!(
+                    self.last_file_click,
+                    Some((last, tick))
+                        if last == index && now.saturating_sub(tick) <= DOUBLE_CLICK_TICKS
+                );
+                self.last_file_click = Some((index, now));
+                self.mark_window_dirty(WindowId::Files);
+                if double
+                    && let Some((name, _, is_dir)) = self.files_rows().get(index).cloned()
+                    && !is_dir
+                {
+                    match self.open_file_in_notepad(&name) {
+                        Ok(()) => {
+                            self.open_and_focus(WindowId::Notepad);
+                            self.push_term_line(format!("Açıldı: {name}"));
+                            self.mark_window_dirty(WindowId::Notepad);
+                        }
+                        Err(err) => self.push_term_line(err.to_owned()),
+                    }
                 }
+                return;
             }
         }
     }
@@ -1183,25 +1274,29 @@ impl DesktopState {
     /// Returns `(name, kind, is_directory)` rows for the selected Dosya Gezgini section.
     fn files_rows(&self) -> Vec<(String, &'static str, bool)> {
         match self.files_section {
-            0 => vec![
-                ("hello.txt".to_owned(), "13 B", false),
-                ("readme.txt".to_owned(), "1400 B", false),
-            ],
-            1 => {
-                if self.files_esp_entries.is_empty() {
-                    vec![("EFI".to_owned(), "KLASOR", true)]
-                } else {
-                    self.files_esp_entries
-                        .iter()
-                        .map(|(name, is_dir)| {
-                            (
-                                name.clone(),
-                                if *is_dir { "KLASOR" } else { "DOSYA" },
-                                *is_dir,
-                            )
-                        })
-                        .collect()
+            0 | 1 => {
+                let mut rows: Vec<(String, &'static str, bool)> = self
+                    .files_esp_entries
+                    .iter()
+                    .filter(|(name, _)| {
+                        self.files_section == 0 || !name.trim_end_matches('/').contains('/')
+                    })
+                    .map(|(name, is_dir)| {
+                        (
+                            name.trim_end_matches('/').to_owned(),
+                            if *is_dir { "KLASOR" } else { "DOSYA" },
+                            *is_dir,
+                        )
+                    })
+                    .collect();
+                match self.files_sort {
+                    1 => rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0))),
+                    _ => rows.sort_by(|a, b| a.0.cmp(&b.0)),
                 }
+                if rows.is_empty() {
+                    rows.push(("(bos)".to_owned(), "", true));
+                }
+                rows
             }
             _ => vec![
                 ("ZeldFS  /".to_owned(), "rw", true),
@@ -1340,9 +1435,10 @@ impl DesktopState {
         }
 
         // 5. Desktop icons on the left column.
+        let (cell_w, cell_h) = self.icon_cell();
         for (slot, id) in APP_ORDER.into_iter().enumerate() {
-            let (ix, iy) = Self::icon_origin(slot);
-            if (ix..ix + 68).contains(&px) && (iy..iy + 74).contains(&py) {
+            let (ix, iy) = self.icon_origin(slot);
+            if (ix..ix + cell_w).contains(&px) && (iy..iy + cell_h).contains(&py) {
                 self.open_and_focus(id);
                 self.mark_window_dirty(id);
                 self.mark_dirty_rect(self.taskbar_center_bounds());
@@ -1386,6 +1482,9 @@ impl DesktopState {
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     fn save_notepad_to_fat32(&mut self) -> Result<(), &'static str> {
+        if self.notepad_filename.contains('/') {
+            return Err("salt okunur dosya");
+        }
         let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
         let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
         let name = Self::notepad_format_83(&self.notepad_filename);
@@ -1419,14 +1518,174 @@ impl DesktopState {
         Ok(())
     }
 
+    /// Reads a file from the ESP into a string (disk builds only).
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn read_file_from_disk(&self, path: &str) -> Result<String, &'static str> {
+        let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
+        let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let entry =
+            crate::fs::fat32::resolve_path(&volume, &parts).map_err(|_| "dosya bulunamadi")?;
+        let mut data = vec![0u8; entry.size as usize];
+        let read = volume
+            .read_file(entry, &mut data)
+            .map_err(|_| "dosya okunamadi")?;
+        data.truncate(read);
+        Ok(String::from_utf8_lossy(&data).into_owned())
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    fn read_file_from_disk(&self, _path: &str) -> Result<String, &'static str> {
+        Err("disk yok")
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn create_file_on_disk(&self, name: &str, data: &[u8]) -> Result<(), &'static str> {
+        let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
+        let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
+        let entry_name = Self::notepad_format_83(name);
+        volume
+            .create_root_file(entry_name, data)
+            .map(|_| ())
+            .map_err(|_| "dosya olusturulamadi")
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    fn create_file_on_disk(&self, _name: &str, _data: &[u8]) -> Result<(), &'static str> {
+        Err("disk yok")
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn create_folder_on_disk(&self, name: &str) -> Result<(), &'static str> {
+        let part = crate::fs::fat32::find_esp_partition().map_err(|_| "esp bulunamadi")?;
+        let volume = crate::fs::fat32::mount(part).map_err(|_| "fat32 baglanamadi")?;
+        let entry_name = Self::notepad_format_83(name);
+        volume
+            .create_root_dir(entry_name)
+            .map(|_| ())
+            .map_err(|_| "klasor olusturulamadi")
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    fn create_folder_on_disk(&self, _name: &str) -> Result<(), &'static str> {
+        Err("disk yok")
+    }
+
+    /// Re-reads the ESP tree from disk into the explorer list.
+    fn refresh_files_from_disk(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if let Ok(part) = crate::fs::fat32::find_esp_partition()
+            && let Ok(volume) = crate::fs::fat32::mount(part)
+            && let Ok(entries) = volume.walk_tree(3)
+        {
+            self.files_esp_entries = entries;
+        }
+        let count = self.files_rows().len();
+        self.files_selected = self.files_selected.min(count.saturating_sub(1));
+        self.mark_window_dirty(WindowId::Files);
+    }
+
+    /// Loads `name` from the ESP into a fresh Notepad tab.
+    fn open_file_in_notepad(&mut self, name: &str) -> Result<(), &'static str> {
+        let content = self.read_file_from_disk(name)?;
+        self.store_notepad_active();
+        self.notepad_tabs
+            .push((name.to_owned(), content.clone(), false));
+        self.notepad_active = self.notepad_tabs.len() - 1;
+        self.notepad_filename = name.to_owned();
+        self.notepad_text = content;
+        self.notepad_dirty = false;
+        self.notepad_selection = None;
+        self.mark_window_dirty(WindowId::Notepad);
+        Ok(())
+    }
+
+    /// Picks the first free `STEM[.EXT]` name within FAT 8.3 limits.
+    fn unique_esp_name(&self, stem: &str, ext: &str) -> String {
+        for n in 0..1000u32 {
+            let suffix = if n == 0 {
+                String::new()
+            } else {
+                format!("{n}")
+            };
+            let base = format!("{stem}{suffix}");
+            if base.len() > 8 {
+                continue;
+            }
+            let name = if ext.is_empty() {
+                base
+            } else {
+                format!("{base}.{ext}")
+            };
+            if !self
+                .files_esp_entries
+                .iter()
+                .any(|(entry, _)| entry.trim_end_matches('/').eq_ignore_ascii_case(&name))
+            {
+                return name;
+            }
+        }
+        format!("{stem}.{ext}")
+    }
+
+    fn create_new_folder(&mut self) {
+        self.files_section = 1;
+        let name = self.unique_esp_name("YENI", "");
+        match self.create_folder_on_disk(&name) {
+            Ok(()) => {
+                self.refresh_files_from_disk();
+                if let Some(index) = self
+                    .files_rows()
+                    .iter()
+                    .position(|(row, _, _)| row.trim_end_matches('/').eq_ignore_ascii_case(&name))
+                {
+                    self.files_selected = index;
+                }
+                self.push_term_line(format!("Klasör oluşturuldu: {name}"));
+                self.open_and_focus(WindowId::Files);
+            }
+            Err(err) => self.push_term_line(err.to_owned()),
+        }
+        self.mark_window_dirty(WindowId::Files);
+    }
+
+    fn create_new_text_file(&mut self) {
+        self.files_section = 1;
+        let name = self.unique_esp_name("YENI", "TXT");
+        match self.create_file_on_disk(&name, b"") {
+            Ok(()) => {
+                self.refresh_files_from_disk();
+                if let Some(index) = self
+                    .files_rows()
+                    .iter()
+                    .position(|(row, _, _)| row.eq_ignore_ascii_case(&name))
+                {
+                    self.files_selected = index;
+                }
+                self.store_notepad_active();
+                self.notepad_tabs.push((name.clone(), String::new(), false));
+                self.notepad_active = self.notepad_tabs.len() - 1;
+                self.notepad_filename = name.clone();
+                self.notepad_text.clear();
+                self.notepad_dirty = false;
+                self.notepad_selection = None;
+                self.push_term_line(format!("Dosya oluşturuldu: {name}"));
+                self.open_and_focus(WindowId::Notepad);
+                self.mark_window_dirty(WindowId::Notepad);
+            }
+            Err(err) => self.push_term_line(err.to_owned()),
+        }
+        self.mark_window_dirty(WindowId::Files);
+    }
+
     fn notepad_index_from_point(&self, px: i32, py: i32, win: Window) -> usize {
         let lx = px - (win.x + 22);
         let ly = py - (win.y + TITLEBAR_H + TAB_STRIP_H + 20);
         if lx < 0 || ly < 0 {
             return 0;
         }
-        let row = (ly / 18).clamp(0, 15) as usize;
-        let col = (lx / GLYPH_W as i32).clamp(0, 120) as usize;
+        let row = (ly / 20).clamp(0, 15) as usize;
+        let col = (lx / (GLYPH_W as i32 * 2)).clamp(0, 120) as usize;
         let mut index = 0usize;
         for (line_index, line) in self.notepad_text.lines().enumerate() {
             if line_index == row {
@@ -1780,81 +2039,57 @@ impl DesktopState {
         (index < self.files_rows().len()).then_some(index)
     }
 
-    /// Sidebar section row under the cursor, if any.
-    fn files_sidebar_hit(&self, px: i32, py: i32) -> Option<usize> {
-        let win = self
-            .windows
-            .iter()
-            .rev()
-            .find(|w| w.open && !w.minimized && w.id == WindowId::Files)?;
-        if px < win.x + 8 || px >= win.x + 8 + FILES_SIDEBAR_W {
-            return None;
-        }
-        let cy = win.y + TITLEBAR_H + TAB_STRIP_H + 6;
-        for slot in 0..3usize {
-            let ry = cy + 34 + slot as i32 * FILES_SIDEBAR_ROW_H;
-            if (ry..ry + FILES_SIDEBAR_ROW_H).contains(&py) {
-                return Some(slot);
-            }
-        }
-        None
-    }
-
     /// Resolves an in-flight file/icon drag against the drop targets.
     fn finish_drag(&mut self) {
+        let mut full_redraw = false;
+        let mut repaint = Rect::new(self.mouse_x - 160, self.mouse_y - 120, 320, 240);
+
         if let Some((index, _, _, active)) = self.file_drag.take()
             && active
         {
-            let name = self
-                .files_rows()
-                .get(index)
-                .map(|(name, _, _)| name.clone())
-                .unwrap_or_default();
-            if let Some(slot) = self.files_sidebar_hit(self.mouse_x, self.mouse_y) {
-                self.files_section = slot;
-                self.files_selected = 0;
-                self.push_term_line(format!("Tasindi: {name} -> bolum {slot}"));
-                self.mark_window_dirty(WindowId::Files);
-            } else if self
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.open && !w.minimized)
-                .is_some_and(|w| {
-                    w.id == WindowId::Notepad
-                        && (w.x..w.x + w.w).contains(&self.mouse_x)
-                        && (w.y..w.y + w.h).contains(&self.mouse_y)
-                })
+            let row = self.files_rows().get(index).cloned();
+            if let Some((name, _, is_dir)) = row
+                && !is_dir
+                && self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.open && !w.minimized)
+                    .is_some_and(|w| {
+                        w.id == WindowId::Notepad
+                            && (w.x..w.x + w.w).contains(&self.mouse_x)
+                            && (w.y..w.y + w.h).contains(&self.mouse_y)
+                    })
             {
-                self.notepad_filename = name.clone();
-                self.notepad_text = format!("Dosya birakildi: {name}");
-                self.notepad_dirty = true;
-                self.push_term_line(format!("Birakildi -> Not Defteri: {name}"));
-                self.mark_window_dirty(WindowId::Notepad);
+                match self.open_file_in_notepad(&name) {
+                    Ok(()) => {
+                        self.open_and_focus(WindowId::Notepad);
+                        self.push_term_line(format!("Açıldı: {name}"));
+                        self.mark_window_dirty(WindowId::Notepad);
+                    }
+                    Err(err) => self.push_term_line(err.to_owned()),
+                }
             }
         }
 
-        if let Some((id, _, _, active)) = self.icon_drag.take()
+        if let Some((id, sx, sy, active)) = self.icon_drag.take()
             && active
+            && let Some(slot) = APP_ORDER.iter().position(|candidate| *candidate == id)
         {
-            let name = format!("{}.lnk", id.short_title());
-            let over_files = self
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.open && !w.minimized)
-                .is_some_and(|w| {
-                    w.id == WindowId::Files
-                        && (w.x..w.x + w.w).contains(&self.mouse_x)
-                        && (w.y..w.y + w.h).contains(&self.mouse_y)
-                });
-            if over_files {
-                self.files_esp_entries.push((name.clone(), false));
-                self.push_term_line(format!("Kisayol olusturuldu: {name}"));
-                self.mark_window_dirty(WindowId::Files);
-            }
+            let (ox, oy) = self.icon_origin(slot);
+            let (cell_w, cell_h) = self.icon_cell();
+            let max_x = (self.width - cell_w).max(0);
+            let max_y = (self.height - TASKBAR_H - cell_h).max(0);
+            let nx = (ox + self.mouse_x - sx).clamp(0, max_x);
+            let ny = (oy + self.mouse_y - sy).clamp(0, max_y);
+            self.icon_positions[slot] = (nx, ny);
+            full_redraw = true;
         }
-        self.mark_dirty_rect(Rect::new(self.mouse_x - 80, self.mouse_y - 10, 160, 20));
+
+        if full_redraw {
+            repaint = Rect::new(0, 0, self.width, self.height);
+        }
+        self.mark_dirty_rect(repaint);
     }
 
     /// Middle-click closes the tab under the cursor.
@@ -1903,14 +2138,21 @@ impl DesktopState {
                     230,
                 );
             }
-            let label: String = title.chars().take(11).collect();
-            canvas.draw_text(
+            let label: String = title.chars().take(8).collect();
+            canvas.draw_text_scaled(
                 rect.x + 8,
-                rect.y + 8,
+                rect.y + (rect.h - 16) / 2,
                 &label,
                 if selected { 0xF8FAFC } else { 0x94A3B8 },
+                2,
             );
-            canvas.draw_text(rect.x + rect.w - 14, rect.y + 8, "x", 0x94A3B8);
+            canvas.draw_text_scaled(
+                rect.x + rect.w - 18,
+                rect.y + (rect.h - 16) / 2,
+                "x",
+                0x94A3B8,
+                2,
+            );
         }
     }
 
@@ -2060,44 +2302,27 @@ impl DesktopState {
     fn apply_menu_action(&mut self, action: MenuAction) {
         match action {
             MenuAction::Refresh => {
+                self.refresh_files_from_disk();
                 self.mark_dirty_rect(Rect::new(0, 0, self.width, self.height));
-                self.push_term_line(String::from("Masaustu yenilendi"));
-                self.mark_window_dirty(WindowId::Terminal);
+                self.push_term_line(String::from("Yenilendi"));
             }
             MenuAction::ViewMode(mode) => {
-                self.push_term_line(format!("Gorunum: {mode}"));
-                self.mark_window_dirty(WindowId::Files);
+                self.set_icon_scale(if mode >= 2 { 2 } else { 1 });
+            }
+            MenuAction::ArrangeIcons => {
+                self.arrange_icons();
+                self.push_term_line(String::from("Simgeler hizalandi"));
             }
             MenuAction::SortMode(mode) => {
-                self.push_term_line(format!("Siralama: {mode}"));
+                self.files_sort = mode;
+                self.files_selected = 0;
                 self.mark_window_dirty(WindowId::Files);
             }
             MenuAction::NewFolder => {
-                self.push_term_line(String::from("Yeni klasor: /esp"));
-                self.mark_window_dirty(WindowId::Files);
+                self.create_new_folder();
             }
             MenuAction::NewTextFile => {
-                self.open_and_focus(WindowId::Notepad);
-                self.notepad_text.clear();
-                self.notepad_filename = String::from("yeni.txt");
-                self.notepad_dirty = true;
-                self.mark_window_dirty(WindowId::Notepad);
-            }
-            MenuAction::NewShortcut => {
-                self.push_term_line(String::from("Kisayol sihirbazi: yakin"))
-            }
-            MenuAction::Paste => {
-                self.notepad_context_open = false;
-                self.push_term_line(String::from("Yapistirildi (pano bos ise yok sayilir)"));
-                self.mark_window_dirty(WindowId::Notepad);
-            }
-            MenuAction::PasteShortcut => {
-                self.push_term_line(String::from("Kisayol yapistirildi"));
-            }
-            MenuAction::Undo => {
-                self.notepad_text.pop();
-                self.notepad_dirty = true;
-                self.mark_window_dirty(WindowId::Notepad);
+                self.create_new_text_file();
             }
             MenuAction::OpenTerminal => {
                 self.open_and_focus(WindowId::Terminal);
@@ -2112,11 +2337,6 @@ impl DesktopState {
                 self.mark_window_dirty(WindowId::Notepad);
             }
             MenuAction::DisplaySettings => {
-                self.settings_tab = 1;
-                self.open_and_focus(WindowId::Settings);
-                self.mark_window_dirty(WindowId::Settings);
-            }
-            MenuAction::Personalize => {
                 self.settings_tab = 1;
                 self.open_and_focus(WindowId::Settings);
                 self.mark_window_dirty(WindowId::Settings);
@@ -2153,13 +2373,11 @@ impl DesktopState {
         canvas.set_clip(Some(dirty));
         canvas.blit_wallpaper_rect(&self.wallpaper, dirty);
 
-        // Desktop icons on left (only redraw if dirty region overlaps).
-        let icons_rect = Rect::new(8, 12, 174, 360);
-        if dirty.intersects(icons_rect) {
-            for (slot, id) in APP_ORDER.into_iter().enumerate() {
-                let (ix, iy) = Self::icon_origin(slot);
-                self.draw_desktop_icon(canvas, ix, iy, id);
-            }
+        // Desktop icons can be repositioned freely, so redraw them every frame
+        // (the canvas clip limits pixels to the dirty region).
+        for (slot, id) in APP_ORDER.into_iter().enumerate() {
+            let (ix, iy) = self.icon_origin(slot);
+            self.draw_desktop_icon(canvas, ix, iy, id);
         }
 
         // Desktop watermark above the taskbar (windows still cover it when overlapping).
@@ -2187,17 +2405,17 @@ impl DesktopState {
         // Drag ghost for desktop icons and file rows.
         if let Some((id, _, _, true)) = self.icon_drag {
             let label = id.short_title();
-            let w = label.len() as i32 * GLYPH_W as i32 + 24;
-            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 22, 5, 0x1D4ED8, 230);
-            canvas.draw_text(self.mouse_x + 20, self.mouse_y + 15, label, 0xF8FAFC);
+            let w = label.chars().count() as i32 * GLYPH_W as i32 * 2 + 28;
+            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 32, 6, 0x1D4ED8, 235);
+            canvas.draw_text_scaled(self.mouse_x + 22, self.mouse_y + 16, label, 0xF8FAFC, 2);
         }
         if let Some((index, _, _, true)) = self.file_drag
             && let Some((name, _, _)) = self.files_rows().get(index)
         {
-            let label: String = name.chars().take(24).collect();
-            let w = label.len() as i32 * GLYPH_W as i32 + 24;
-            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 22, 5, 0x0D9488, 230);
-            canvas.draw_text(self.mouse_x + 20, self.mouse_y + 15, &label, 0xF8FAFC);
+            let label: String = name.chars().take(20).collect();
+            let w = label.chars().count() as i32 * GLYPH_W as i32 * 2 + 28;
+            canvas.fill_rounded_rect(self.mouse_x + 10, self.mouse_y + 8, w, 32, 6, 0x0D9488, 235);
+            canvas.draw_text_scaled(self.mouse_x + 22, self.mouse_y + 16, &label, 0xF8FAFC, 2);
         }
 
         // Full-width Win11-style frosted dark glass taskbar.
@@ -2345,13 +2563,18 @@ impl DesktopState {
     }
 
     fn draw_desktop_icon(&self, canvas: &mut Canvas, x: i32, y: i32, id: WindowId) {
+        let (cell_w, cell_h) = self.icon_cell();
+        let large = self.icon_scale >= 2;
         let hovered = self.hover == HoverTarget::DesktopIcon(id);
         if hovered {
-            canvas.fill_rounded_rect(x, y, 68, 74, 8, 0xCBD5E1, 32);
-            canvas.draw_rounded_outline(x, y, 68, 74, 8, 0x94A3B8, 110);
+            canvas.fill_rounded_rect(x, y, cell_w, cell_h, 10, 0xCBD5E1, 38);
+            canvas.draw_rounded_outline(x, y, cell_w, cell_h, 10, 0xBAE6FD, 140);
         }
 
-        self.draw_vector_app_icon(canvas, x + 16, y + 6, 36, id);
+        let icon_size = if large { 64 } else { 32 };
+        let icon_x = x + (cell_w - icon_size) / 2;
+        let icon_y = y + if large { 10 } else { 6 };
+        self.draw_vector_app_icon(canvas, icon_x, icon_y, icon_size, id);
 
         let label = match id {
             WindowId::Terminal => "Terminal",
@@ -2359,13 +2582,28 @@ impl DesktopState {
             WindowId::Notepad => "Not Defteri",
             WindowId::Calculator => "Hesap",
             WindowId::Settings => "Ayarlar",
-            WindowId::TaskManager => "Gorev",
-            WindowId::SysInfo => "Monitor",
-            WindowId::About => "Hakkinda",
+            WindowId::TaskManager => "Görev",
+            WindowId::SysInfo => "Monitör",
+            WindowId::About => "Hakkında",
         };
-        let lx = x + (68 - label.len() as i32 * GLYPH_W as i32) / 2;
-        canvas.draw_text(lx + 1, y + 53, label, 0x050914);
-        canvas.draw_text(lx, y + 52, label, 0xF8FAFC);
+        let scale = if large { 2 } else { 1 };
+        let line_h = 8 * scale + 2;
+        let mut lines: Vec<&str> = Vec::new();
+        if large && let Some((first, second)) = label.split_once(' ') {
+            lines.push(first);
+            lines.push(second);
+        } else {
+            lines.push(label);
+        }
+        let text_top = icon_y + icon_size + 6;
+        for (index, line) in lines.iter().take(2).enumerate() {
+            let width = line.chars().count() as i32 * GLYPH_W as i32 * scale;
+            let lx = x + (cell_w - width) / 2;
+            let ly = text_top + index as i32 * line_h;
+            let shadow = 0x050914;
+            canvas.draw_text_scaled(lx + 1, ly + 1, line, shadow, scale as usize);
+            canvas.draw_text_scaled(lx, ly, line, 0xF8FAFC, scale as usize);
+        }
     }
 
     fn draw_taskbar(&self, canvas: &mut Canvas, active_id: Option<WindowId>) {
@@ -2600,7 +2838,13 @@ impl DesktopState {
         );
 
         canvas.fill_circle_aa(win.x + 16, win.y + TITLEBAR_H / 2, 5, win.id.accent(), 255);
-        canvas.draw_text(win.x + 28, win.y + 13, win.id.title(), 0xF8FAFC);
+        canvas.draw_text_scaled(
+            win.x + 28,
+            win.y + (TITLEBAR_H - 16) / 2,
+            win.id.title(),
+            0xF8FAFC,
+            2,
+        );
 
         let cy = win.y + TITLEBAR_H / 2;
         let min_cx = win.x + win.w - 40;
@@ -2635,26 +2879,32 @@ impl DesktopState {
                     0xF8FAFC,
                     255,
                 );
-                canvas.fill_rounded_rect(bx, tab_top + 10, 64, 24, 5, 0xE2E8F0, 255);
-                canvas.draw_text(bx + 16, tab_top + 18, "Ac", 0x1E293B);
-                canvas.fill_rounded_rect(bx + 72, tab_top + 10, 72, 24, 5, 0x2563EB, 255);
-                canvas.draw_text(bx + 84, tab_top + 18, "Kaydet", 0xFFFFFF);
+                canvas.fill_rounded_rect(bx, tab_top + 10, 76, 24, 5, 0xE2E8F0, 255);
+                canvas.draw_text_scaled(bx + 14, tab_top + 14, "Aç", 0x1E293B, 2);
+                canvas.fill_rounded_rect(bx + 84, tab_top + 10, 116, 24, 5, 0x2563EB, 255);
+                canvas.draw_text_scaled(bx + 96, tab_top + 14, "Kaydet", 0xFFFFFF, 2);
                 let mut ly = by + TAB_STRIP_H + 30;
                 for line in self.notepad_text.lines().take(14) {
-                    canvas.draw_text(bx + 4, ly, line, 0x1E293B);
-                    ly += 18;
+                    canvas.draw_text_scaled(
+                        bx + 4,
+                        ly,
+                        &line.chars().take(38).collect::<String>(),
+                        0x1E293B,
+                        2,
+                    );
+                    ly += 20;
                 }
                 if let Some((start, end)) = self.notepad_selection {
                     let low = start.min(end).min(self.notepad_text.len());
                     let high = start.max(end).min(self.notepad_text.len());
                     if low < high {
                         let selected = &self.notepad_text[low..high];
-                        let width = (selected.len() as i32 * GLYPH_W as i32).min(win.w - 24);
+                        let width = (selected.len() as i32 * GLYPH_W as i32 * 2).min(win.w - 24);
                         canvas.fill_rect_alpha(
                             bx + 4,
                             by + TAB_STRIP_H + 30,
                             width,
-                            8,
+                            16,
                             0x2563EB,
                             110,
                         );
@@ -2703,7 +2953,7 @@ impl DesktopState {
                     0x1E293B,
                     160,
                 );
-                let titles = ["Ana Dizin", "ESP (/esp)", "Sistem"];
+                let titles = ["Tümü", "ESP", "Sistem"];
                 for (slot, title) in titles.iter().enumerate() {
                     let ry = cy + 34 + slot as i32 * FILES_SIDEBAR_ROW_H;
                     let selected = self.files_section == slot;
@@ -2712,7 +2962,7 @@ impl DesktopState {
                             win.x + 12,
                             ry,
                             FILES_SIDEBAR_W - 8,
-                            24,
+                            FILES_SIDEBAR_ROW_H - 6,
                             6,
                             0x1E3A5F,
                             235,
@@ -2723,19 +2973,26 @@ impl DesktopState {
                         1 => 0x38BDF8,
                         _ => 0x14B8A6,
                     };
-                    canvas.fill_circle_aa(win.x + 24, ry + 12, 4, dot, 255);
-                    canvas.draw_text(
-                        win.x + 34,
-                        ry + 8,
+                    canvas.fill_circle_aa(
+                        win.x + 24,
+                        ry + FILES_SIDEBAR_ROW_H / 2 - 3,
+                        5,
+                        dot,
+                        255,
+                    );
+                    canvas.draw_text_scaled(
+                        win.x + 38,
+                        ry + (FILES_SIDEBAR_ROW_H - 6 - 16) / 2 + 1,
                         title,
                         if selected { 0xF8FAFC } else { 0x94A3B8 },
+                        2,
                     );
                 }
 
                 let lx = win.x + 8 + FILES_SIDEBAR_W + 8;
                 let list_w = win.w - FILES_SIDEBAR_W - 24;
                 canvas.fill_rounded_rect(lx, cy, list_w, FILES_HEADER_H, 7, 0x101C31, 235);
-                canvas.draw_text(lx + 10, cy + 10, "zeld-vfs  /  esp", 0x7DD3FC);
+                canvas.draw_text_scaled(lx + 10, cy + 9, "zeld-vfs  /  esp", 0x7DD3FC, 2);
 
                 let rows = self.files_rows();
                 let mut ry = cy + FILES_HEADER_H + 6;
@@ -2748,28 +3005,30 @@ impl DesktopState {
                         canvas.fill_rounded_rect(lx, ry, list_w, FILES_ROW_H - 2, 5, 0x1E3A5F, 220);
                     }
                     if *is_dir {
-                        canvas.fill_rounded_rect(lx + 8, ry + 5, 13, 10, 2, 0xF59E0B, 235);
-                        canvas.fill_rect(lx + 10, ry + 3, 6, 3, 0xFBBF24);
+                        canvas.fill_rounded_rect(lx + 8, ry + 9, 18, 13, 2, 0xF59E0B, 235);
+                        canvas.fill_rect(lx + 10, ry + 6, 8, 4, 0xFBBF24);
                     } else {
-                        canvas.fill_rounded_rect(lx + 8, ry + 3, 10, 13, 2, 0x334155, 240);
-                        canvas.fill_rect_alpha(lx + 10, ry + 6, 6, 1, 0x94A3B8, 200);
-                        canvas.fill_rect_alpha(lx + 10, ry + 9, 6, 1, 0x94A3B8, 160);
+                        canvas.fill_rounded_rect(lx + 10, ry + 6, 14, 18, 2, 0x334155, 240);
+                        canvas.fill_rect_alpha(lx + 13, ry + 11, 8, 1, 0x94A3B8, 200);
+                        canvas.fill_rect_alpha(lx + 13, ry + 15, 8, 1, 0x94A3B8, 160);
                     }
                     let depth = name
                         .matches('/')
                         .count()
                         .saturating_sub(usize::from(*is_dir));
-                    canvas.draw_text(
-                        lx + 27 + depth as i32 * 10,
-                        ry + 6,
-                        name,
+                    let display: String = name.chars().take(24).collect();
+                    canvas.draw_text_scaled(
+                        lx + 32 + depth as i32 * 14,
+                        ry + 7,
+                        &display,
                         if selected { 0xF8FAFC } else { 0xCBD5E1 },
+                        2,
                     );
-                    let kw = kind.len() as i32 * GLYPH_W as i32;
-                    canvas.draw_text(lx + list_w - kw - 10, ry + 6, kind, 0x64748B);
+                    let kw = kind.chars().count() as i32 * GLYPH_W as i32 * 2;
+                    canvas.draw_text_scaled(lx + list_w - kw - 10, ry + 7, kind, 0x64748B, 2);
                     ry += FILES_ROW_H;
                 }
-                let footer = format!("{} oge  |  zeld-vfs", rows.len());
+                let footer = format!("{} öğe  |  çift tık: aç", rows.len());
                 canvas.draw_text(lx, win.y + win.h - 20, &footer, 0x64748B);
             }
             WindowId::Terminal => {
@@ -2783,9 +3042,10 @@ impl DesktopState {
                     0x060A13,
                     240,
                 );
-                let line_step = (GLYPH_H + 7) as i32;
+                let line_step = (GLYPH_H * 2 + 4) as i32;
                 let max_visible =
                     ((win.h - TITLEBAR_H - TAB_STRIP_H - 38) / line_step).max(1) as usize;
+                let max_chars = ((win.w - 40) / (GLYPH_W as i32 * 2)).max(8) as usize;
                 let start = self.term_lines.len().saturating_sub(max_visible);
                 let mut ly = by + TAB_STRIP_H;
                 for line in &self.term_lines[start..] {
@@ -2796,11 +3056,13 @@ impl DesktopState {
                     } else {
                         0xCBD5E1
                     };
-                    canvas.draw_text(bx, ly, line, color);
+                    let clip: String = line.chars().take(max_chars).collect();
+                    canvas.draw_text_scaled(bx, ly, &clip, color, 2);
                     ly += line_step;
                 }
                 let prompt = format!("zeld> {}_", self.term_input);
-                canvas.draw_text(bx, ly, &prompt, 0x4ADE80);
+                let clip: String = prompt.chars().take(max_chars).collect();
+                canvas.draw_text_scaled(bx, ly, &clip, 0x4ADE80, 2);
             }
             WindowId::SysInfo => {
                 let used_ram = self
@@ -3168,13 +3430,13 @@ mod tests {
     #[test]
     fn file_explorer_lists_zeldfs_and_live_esp() {
         let mut desktop = DesktopState::new(800, 600, test_snapshot());
-        assert_eq!(desktop.files_rows().len(), 2);
-
         desktop.set_esp_entries(vec![
             ("EFI".to_owned(), true),
             ("BOOTX64.EFI".to_owned(), false),
         ]);
         desktop.files_section = 1;
+        assert_eq!(desktop.files_rows().len(), 2);
+
         let rows = desktop.files_rows();
         assert!(
             rows.iter()

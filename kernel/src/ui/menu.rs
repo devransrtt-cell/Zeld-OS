@@ -12,14 +12,14 @@ use alloc::vec::Vec;
 
 use super::canvas::{Canvas, Rect};
 
-const ROW_H: i32 = 38;
-const SEP_H: i32 = 9;
-const PAD_Y: i32 = 5;
-const PAD_X: i32 = 12;
-const ICON: i32 = 16;
-const TEXT_SCALE: usize = 1;
+const ROW_H: i32 = 44;
+const SEP_H: i32 = 11;
+const PAD_Y: i32 = 6;
+const PAD_X: i32 = 14;
+const ICON: i32 = 20;
+const TEXT_SCALE: usize = 2;
 const TEXT_H: i32 = 8 * TEXT_SCALE as i32;
-const MENU_RADIUS: i32 = 8;
+const MENU_RADIUS: i32 = 10;
 const SUBMENU_OVERLAP: i32 = 4;
 const HOVER_INSET: i32 = 5;
 
@@ -40,15 +40,11 @@ pub enum MenuAction {
     SortMode(u8),
     NewFolder,
     NewTextFile,
-    NewShortcut,
-    Paste,
-    PasteShortcut,
-    Undo,
+    ArrangeIcons,
     OpenTerminal,
     OpenFiles,
     OpenNotepad,
     DisplaySettings,
-    Personalize,
     TaskManager,
     TaskbarSettings,
     ToggleStart,
@@ -60,17 +56,13 @@ pub enum MenuIcon {
     Refresh,
     View,
     Sort,
-    Paste,
-    Undo,
     New,
     Folder,
     TextFile,
-    Shortcut,
     Terminal,
     Files,
     Notepad,
     Display,
-    Personalize,
     Monitor,
     Taskbar,
     Start,
@@ -100,18 +92,8 @@ impl MenuItem {
         }
     }
 
-    fn shortcut(mut self, shortcut: &str) -> Self {
-        self.shortcut = Some(String::from(shortcut));
-        self
-    }
-
     fn icon(mut self, icon: MenuIcon) -> Self {
         self.icon = Some(icon);
-        self
-    }
-
-    fn disabled(mut self) -> Self {
-        self.enabled = false;
         self
     }
 
@@ -530,10 +512,6 @@ fn draw_icon(canvas: &mut Canvas, icon: MenuIcon, x: i32, y: i32, enabled: bool)
             canvas.fill_rect(x + 6, y + ICON - 4, 4, 3, 0x475569);
             canvas.fill_rect(x + 3, y + ICON - 1, 10, 1, 0x475569);
         }
-        MenuIcon::Personalize => {
-            canvas.fill_circle_aa(x + ICON / 2, y + ICON / 2, ICON / 2, 0x8B5CF6, alpha);
-            canvas.fill_circle_aa(x + ICON / 2, y + ICON / 2, ICON / 3, 0xFDE68A, alpha);
-        }
         MenuIcon::Refresh => {
             canvas.draw_circle_outline_aa(
                 x + ICON / 2,
@@ -561,10 +539,6 @@ fn draw_icon(canvas: &mut Canvas, icon: MenuIcon, x: i32, y: i32, enabled: bool)
                 canvas.fill_rect(x + 1, y + 2 + row * 5, ICON - 6 + row * 2, 2, 0x64748B);
             }
         }
-        MenuIcon::Paste | MenuIcon::Undo | MenuIcon::Shortcut => {
-            canvas.fill_rounded_rect(x + 2, y + 2, ICON - 4, ICON - 3, 2, 0x94A3B8, alpha);
-            canvas.fill_rounded_rect(x + 5, y, ICON - 10, 5, 1, 0x475569, alpha);
-        }
         MenuIcon::Terminal => {
             canvas.fill_rounded_rect(x, y + 1, ICON, ICON - 2, 2, 0x0F172A, alpha);
             canvas.draw_line_aa(x + 4, y + 5, x + 7, y + 8, 1, 0x38BDF8, alpha);
@@ -581,60 +555,37 @@ fn draw_icon(canvas: &mut Canvas, icon: MenuIcon, x: i32, y: i32, enabled: bool)
 
 /// Root desktop context menu matching the Windows 11 layout.
 #[must_use]
-pub fn desktop_menu(paste_enabled: bool, undo_enabled: bool) -> Menu {
+pub fn desktop_menu(icon_scale: i32, sort_mode: u8) -> Menu {
     let view = Menu::new(
-        200,
+        320,
         alloc::vec![
-            MenuItem::action("Büyük simgeler", MenuAction::ViewMode(0)).checked(false),
-            MenuItem::action("Orta boy simgeler", MenuAction::ViewMode(1)).checked(true),
-            MenuItem::action("Küçük simgeler", MenuAction::ViewMode(2)),
+            MenuItem::action("Büyük simgeler", MenuAction::ViewMode(2)).checked(icon_scale >= 2),
+            MenuItem::action("Küçük simgeler", MenuAction::ViewMode(1)).checked(icon_scale < 2),
             MenuItem::separator(),
-            MenuItem::action("Otomatik düzenle", MenuAction::ViewMode(3)),
+            MenuItem::action("Simgeleri hizala", MenuAction::ArrangeIcons),
         ],
     );
     let sort = Menu::new(
-        210,
+        240,
         alloc::vec![
-            MenuItem::action("Ad", MenuAction::SortMode(0)).checked(true),
-            MenuItem::action("Boyut", MenuAction::SortMode(1)),
-            MenuItem::action("Öge türü", MenuAction::SortMode(2)),
-            MenuItem::action("Değiştirme tarihi", MenuAction::SortMode(3)),
+            MenuItem::action("Ada göre", MenuAction::SortMode(0)).checked(sort_mode == 0),
+            MenuItem::action("Türe göre", MenuAction::SortMode(1)).checked(sort_mode == 1),
         ],
     );
     let new = Menu::new(
-        190,
+        260,
         alloc::vec![
             MenuItem::action("Klasör", MenuAction::NewFolder).icon(MenuIcon::Folder),
             MenuItem::action("Metin belgesi", MenuAction::NewTextFile).icon(MenuIcon::TextFile),
-            MenuItem::action("Kısayol", MenuAction::NewShortcut).icon(MenuIcon::Shortcut),
         ],
     );
 
-    let mut paste = MenuItem::action("Yapıştır", MenuAction::Paste).icon(MenuIcon::Paste);
-    if !paste_enabled {
-        paste = paste.disabled();
-    }
-    let mut paste_shortcut = MenuItem::action("Kısayol yapıştır", MenuAction::PasteShortcut);
-    if !paste_enabled {
-        paste_shortcut = paste_shortcut.disabled();
-    }
-    let mut undo = MenuItem::action("Geri Al", MenuAction::Undo)
-        .icon(MenuIcon::Undo)
-        .shortcut("Ctrl+Z");
-    if !undo_enabled {
-        undo = undo.disabled();
-    }
-
     Menu::new(
-        320,
+        420,
         alloc::vec![
             MenuItem::submenu("Görünüm", MenuIcon::View, view),
             MenuItem::submenu("Sıralama ölçütü", MenuIcon::Sort, sort),
             MenuItem::action("Yenile", MenuAction::Refresh).icon(MenuIcon::Refresh),
-            MenuItem::separator(),
-            paste,
-            paste_shortcut,
-            undo,
             MenuItem::separator(),
             MenuItem::action("Zeld Terminal ile aç", MenuAction::OpenTerminal)
                 .icon(MenuIcon::Terminal),
@@ -645,7 +596,6 @@ pub fn desktop_menu(paste_enabled: bool, undo_enabled: bool) -> Menu {
             MenuItem::separator(),
             MenuItem::action("Görüntü ayarları", MenuAction::DisplaySettings)
                 .icon(MenuIcon::Display),
-            MenuItem::action("Kişiselleştir", MenuAction::Personalize).icon(MenuIcon::Personalize),
         ],
     )
 }
@@ -677,7 +627,7 @@ mod tests {
     use super::*;
 
     fn yeni_row_y() -> i32 {
-        let menu = desktop_menu(false, false);
+        let menu = desktop_menu(2, 0);
         let rows = menu.row_rects(0, 0);
         rows.iter()
             .find(|(_, index)| menu.items[*index].label == "Yeni")
@@ -687,7 +637,7 @@ mod tests {
 
     #[test]
     fn desktop_menu_matches_win11_shape() {
-        let menu = desktop_menu(false, false);
+        let menu = desktop_menu(2, 0);
         let labels: Vec<&str> = menu.items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -696,10 +646,6 @@ mod tests {
                 "Sıralama ölçütü",
                 "Yenile",
                 "",
-                "Yapıştır",
-                "Kısayol yapıştır",
-                "Geri Al",
-                "",
                 "Zeld Terminal ile aç",
                 "Dosya Gezgini'nde aç",
                 "Not Defteri ile aç",
@@ -707,18 +653,30 @@ mod tests {
                 "Yeni",
                 "",
                 "Görüntü ayarları",
-                "Kişiselleştir",
             ]
         );
-        assert_eq!(menu.width, 320);
+        assert_eq!(menu.width, 420);
         assert!(menu.items[4].icon.is_some());
         assert!(menu.items[4].shortcut.is_none());
-        assert_eq!(menu.items[6].shortcut.as_deref(), Some("Ctrl+Z"));
+    }
+
+    #[test]
+    fn view_submenu_marks_active_icon_size() {
+        let menu = desktop_menu(2, 0);
+        let view = menu.items[0].children.as_ref().expect("view submenu");
+        let labels: Vec<&str> = view.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Büyük simgeler", "Küçük simgeler", "", "Simgeleri hizala"]
+        );
+        assert!(view.items[0].checked);
+        assert!(!view.items[1].checked);
+        assert_eq!(view.items[3].action, Some(MenuAction::ArrangeIcons));
     }
 
     #[test]
     fn hover_opens_submenu_and_click_selects_child_action() {
-        let menu = desktop_menu(false, false);
+        let menu = desktop_menu(2, 0);
         let y = yeni_row_y();
         let mut state = MenuState::new(menu, 10, 10);
         assert_eq!(state.on_move(20, 10 + y), HoverResult::Inside);
@@ -737,26 +695,20 @@ mod tests {
     }
 
     #[test]
-    fn disabled_rows_do_not_dispatch_actions() {
-        let menu = desktop_menu(false, false);
-        let mut state = MenuState::new(menu, 10, 10);
-        let (rect, _) = state
-            .levels()
-            .first()
-            .map(|(menu, x, y)| {
-                menu.row_rects(*x, *y)
-                    .into_iter()
-                    .find(|(_, index)| menu.items[*index].label == "Yapıştır")
-                    .expect("Yapistir row")
-            })
-            .expect("root level");
-        assert_eq!(state.on_click(rect.x + 8, rect.y + 8), None);
-        assert!(!state.is_closed());
+    fn separators_carry_no_action() {
+        let menu = desktop_menu(2, 0);
+        let separators = menu.items.iter().filter(|item| item.is_separator()).count();
+        assert_eq!(separators, 3);
+        assert!(
+            menu.items
+                .iter()
+                .all(|item| !item.is_separator() || item.action.is_none())
+        );
     }
 
     #[test]
     fn keyboard_navigation_and_escape() {
-        let menu = desktop_menu(false, false);
+        let menu = desktop_menu(2, 0);
         let mut state = MenuState::new(menu, 10, 10);
         state.on_key(crate::drivers::ps2::KeyEvent::Char('j'));
         assert_eq!(state.hover, Some(0));
@@ -770,7 +722,7 @@ mod tests {
 
     #[test]
     fn menu_clamps_into_screen() {
-        let menu = desktop_menu(false, false);
+        let menu = desktop_menu(2, 0);
         let mut state = MenuState::new(menu, 1200, 700);
         state.clamp_to(1280, 720);
         let (menu, x, y) = state.levels()[0];
