@@ -10,6 +10,8 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use crate::drivers::ahci_io;
 use crate::drivers::ata;
 
 const SECTOR_SIZE: u64 = 512;
@@ -88,11 +90,78 @@ impl InstallPlan {
     }
 }
 
+/// Reads a sector from the first available block device (AHCI then ATA PIO).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn disk_read(lba: u32, out: &mut [u8]) -> Result<(), InstallerError> {
+    if ahci_io::read_sector(lba, out).is_ok() {
+        return Ok(());
+    }
+    let mut sector = [0u8; FAT_SECTOR_SIZE];
+    ata::read_sector(lba, &mut sector).map_err(InstallerError::Ata)?;
+    out.copy_from_slice(&sector);
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn disk_read(lba: u32, out: &mut [u8]) -> Result<(), InstallerError> {
+    let mut sector = [0u8; FAT_SECTOR_SIZE];
+    ata::read_sector(lba, &mut sector).map_err(InstallerError::Ata)?;
+    out.copy_from_slice(&sector);
+    Ok(())
+}
+
+/// Writes a sector to the first available block device (AHCI then ATA PIO).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn disk_write(lba: u32, data: &[u8]) -> Result<(), InstallerError> {
+    if ahci_io::write_sector(lba, data).is_ok() {
+        return Ok(());
+    }
+    let mut sector = [0u8; FAT_SECTOR_SIZE];
+    sector.copy_from_slice(data);
+    ata::write_sector(lba, &sector).map_err(InstallerError::Ata)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn disk_write(lba: u32, data: &[u8]) -> Result<(), InstallerError> {
+    let mut sector = [0u8; FAT_SECTOR_SIZE];
+    sector.copy_from_slice(data);
+    ata::write_sector(lba, &sector).map_err(InstallerError::Ata)
+}
+
+/// Returns `(model, sector_count)` for the boot disk, preferring AHCI when the
+/// PIO identify path is unavailable (e.g. VirtualBox SATA-only machines).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn disk_identify() -> Result<(String, u32), InstallerError> {
+    // Derive capacity from the primary GPT header when an AHCI disk answers;
+    // this avoids a long PIO timeout on SATA-only hosts.
+    let mut gpt = [0u8; FAT_SECTOR_SIZE];
+    if ahci_io::read_sector(GPT_HEADER_LBA, &mut gpt).is_ok() && &gpt[0..8] == b"EFI PART" {
+        let alternate = u64::from_le_bytes(
+            gpt[32..40]
+                .try_into()
+                .map_err(|_| InstallerError::GptInvalid)?,
+        );
+        let sectors = alternate
+            .checked_add(1)
+            .filter(|v| *v <= u64::from(u32::MAX))
+            .ok_or(InstallerError::GptInvalid)? as u32;
+        return Ok((String::from("ahci-sata"), sectors));
+    }
+    let id = ata::identify_primary_master().map_err(InstallerError::Ata)?;
+    Ok((id.model, id.lba28_sectors))
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn disk_identify() -> Result<(String, u32), InstallerError> {
+    let id = ata::identify_primary_master().map_err(InstallerError::Ata)?;
+    Ok((id.model, id.lba28_sectors))
+}
+
 /// Reads disk inventory and computes a non-destructive two-partition plan.
 pub fn plan_installation() -> Result<InstallPlan, InstallerError> {
-    let disk = ata::identify_primary_master().map_err(InstallerError::Ata)?;
+    let (model, sectors) = disk_identify()?;
 
-    if disk.lba28_sectors < FIRST_USABLE_LBA + ESP_MIN_SECTOR_COUNT + 2048 {
+    if sectors < FIRST_USABLE_LBA + ESP_MIN_SECTOR_COUNT + 2048 {
         return Err(InstallerError::DiskTooSmall);
     }
 
@@ -103,17 +172,15 @@ pub fn plan_installation() -> Result<InstallPlan, InstallerError> {
     let zeld_start = esp_last
         .checked_add(1)
         .ok_or(InstallerError::EspOutsideDisk)?;
-    let zeld_sectors = disk
-        .lba28_sectors
+    let zeld_sectors = sectors
         .checked_sub(zeld_start)
         .ok_or(InstallerError::EspOutsideDisk)?;
 
-    let target_mib =
-        (disk.lba28_sectors as u64 * SECTOR_SIZE / 1024 / 1024).min(u32::MAX as u64) as u32;
+    let target_mib = (u64::from(sectors) * SECTOR_SIZE / 1024 / 1024).min(u32::MAX as u64) as u32;
 
     let plan = InstallPlan {
-        disk_model: disk.model,
-        disk_sectors: disk.lba28_sectors,
+        disk_model: model,
+        disk_sectors: sectors,
         esp_first_lba: ESP_TARGET_FIRST_LBA,
         esp_last_lba: esp_last,
         zeld_start_lba: zeld_start,
@@ -127,7 +194,7 @@ pub fn plan_installation() -> Result<InstallPlan, InstallerError> {
 
     // Read GPT header only when planning; this function never writes a sector.
     let mut gpt = [0u8; FAT_SECTOR_SIZE];
-    ata::read_sector(GPT_HEADER_LBA, &mut gpt).map_err(InstallerError::Ata)?;
+    disk_read(GPT_HEADER_LBA, &mut gpt)?;
     if &gpt[0..8] != b"EFI PART" {
         return Err(InstallerError::GptMissing);
     }
@@ -149,20 +216,20 @@ pub fn run_write_transaction(plan: &InstallPlan) -> Result<WriteTransaction, Ins
 
     let lba = plan.disk_sectors.saturating_sub(1);
     let mut original = [0u8; FAT_SECTOR_SIZE];
-    ata::read_sector(lba, &mut original).map_err(InstallerError::Ata)?;
+    disk_read(lba, &mut original)?;
 
     let mut checkpoint = [0u8; FAT_SECTOR_SIZE];
     for (index, byte) in checkpoint.iter_mut().enumerate() {
         *byte = (index as u8).wrapping_mul(23).wrapping_add(0x5A);
     }
-    ata::write_sector(lba, &checkpoint).map_err(InstallerError::Ata)?;
+    disk_write(lba, &checkpoint)?;
 
     let mut readback = [0u8; FAT_SECTOR_SIZE];
-    ata::read_sector(lba, &mut readback).map_err(InstallerError::Ata)?;
+    disk_read(lba, &mut readback)?;
     let write_verified = readback == checkpoint;
 
-    ata::write_sector(lba, &original).map_err(InstallerError::Ata)?;
-    ata::read_sector(lba, &mut readback).map_err(InstallerError::Ata)?;
+    disk_write(lba, &original)?;
+    disk_read(lba, &mut readback)?;
     let restore_verified = readback == original;
 
     if !write_verified || !restore_verified {

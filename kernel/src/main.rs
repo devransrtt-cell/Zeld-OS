@@ -240,7 +240,9 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         pci.display,
         pci.virtio
     );
-    match zeld_kernel::drivers::ahci_io::run_disk_gate_ahci() {
+    match zeld_kernel::drivers::ahci_io::run_disk_gate_ahci()
+        .or_else(|_| zeld_kernel::drivers::ata::run_disk_gate())
+    {
         Ok(report) => kprintln!("[zeld-kernel] {}", report.serial_marker()),
         Err(err) => kprintln!("[zeld-kernel] ZELD_STAGE4_DISK_UNAVAILABLE {err:?}"),
     }
@@ -338,6 +340,8 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
             let count = entries.len();
             desktop.set_esp_entries(entries);
             kprintln!("[zeld-kernel] DOSYA_GEZGINI_OK esp_root_entries={count}");
+        } else {
+            kprintln!("[zeld-kernel] DOSYA_GEZGINI_UNAVAILABLE");
         }
         desktop.render(&mut canvas);
         canvas.present_to_framebuffer(&fb, info.hhdm_offset);

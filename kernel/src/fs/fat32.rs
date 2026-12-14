@@ -11,10 +11,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use crate::drivers::ahci_io;
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 use crate::drivers::ata;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use crate::drivers::{ahci_io, ata};
 
 const SECTOR_SIZE: usize = 512;
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -81,7 +81,15 @@ fn read_lba(lba: u32, out: &mut [u8]) -> Result<(), FsError> {
     if out.len() != SECTOR_SIZE || lba == u32::MAX {
         return Err(FsError::Io);
     }
-    ahci_io::read_sector(lba, out).map_err(|_| FsError::Io)
+    // Prefer AHCI DMA; fall back to legacy ATA PIO when no AHCI controller is
+    // present (e.g. Bochs i440fx/IDE).
+    if ahci_io::read_sector(lba, out).is_ok() {
+        return Ok(());
+    }
+    let mut sector = [0u8; SECTOR_SIZE];
+    ata::read_sector(lba, &mut sector).map_err(|_| FsError::Io)?;
+    out.copy_from_slice(&sector);
+    Ok(())
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -102,7 +110,10 @@ fn write_lba(lba: u32, data: &[u8]) -> Result<(), FsError> {
     }
     let mut sector = [0u8; SECTOR_SIZE];
     sector.copy_from_slice(data);
-    ahci_io::write_sector(lba, &sector).map_err(|_| FsError::Io)
+    if ahci_io::write_sector(lba, &sector).is_ok() {
+        return Ok(());
+    }
+    ata::write_sector(lba, &sector).map_err(|_| FsError::Io)
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]

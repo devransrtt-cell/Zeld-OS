@@ -1,5 +1,9 @@
-//! AHCI native DMA I/O (read/write sector) for Stage 4 disk gate.
-//! Clean-room, no ATA PIO legacy ports.
+//! AHCI native DMA I/O (read/write sector) for the Stage 4 disk gate.
+//!
+//! Clean-room implementation of the AHCI 1.3 register interface: per-port
+//! command list, received-FIS area and command tables live in DMA frames that
+//! the host bus adapter reads directly. Commands are issued by writing the port
+//! command-issue (`PxCI`) bit and polled to completion (no interrupts).
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 extern crate alloc;
@@ -8,11 +12,16 @@ use crate::{
     drivers::pci,
     kprintln,
     mm::{frame, paging},
+    sync::IrqSpinLock,
 };
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
 
 const PCI_BAR5: u8 = 0x24;
 const PCI_BAR6: u8 = 0x28;
+const PCI_COMMAND: u8 = 0x04;
+
+const GHC: u64 = 0x04;
 const GHC_AE: u32 = 1 << 31;
 
 const PX_CLB: u64 = 0x00;
@@ -25,18 +34,24 @@ const PX_CMD: u64 = 0x18;
 const PX_TFD: u64 = 0x20;
 const PX_SIG: u64 = 0x24;
 const PX_SSTS: u64 = 0x28;
+const PX_SERR: u64 = 0x30;
 const PX_CI: u64 = 0x38;
-
-const GHC: u64 = 0x04;
-const GHC_IE: u32 = 1 << 1;
 
 const PX_CMD_ST: u32 = 1 << 0;
 const PX_CMD_FRE: u32 = 1 << 4;
-const PX_CMD_CR: u32 = 1 << 15;
 const PX_CMD_FR: u32 = 1 << 14;
+const PX_CMD_CR: u32 = 1 << 15;
 
+const SSTS_DET_MASK: u32 = 0xF;
 const SSTS_DET_PRESENT: u32 = 0x3;
-const SSTS_IPM_ACTIVE: u32 = 0x1;
+const SSTS_IPM_MASK: u32 = 0xF00;
+const SSTS_IPM_ACTIVE: u32 = 0x100;
+
+const SIG_ATA: u32 = 0x0000_0101;
+
+const TFD_ERR: u32 = 1 << 0;
+const TFD_DF: u32 = 1 << 5;
+const TFD_BSY: u32 = 1 << 7;
 
 const CMD_READ_DMA_EXT: u8 = 0x25;
 const CMD_WRITE_DMA_EXT: u8 = 0x35;
@@ -46,17 +61,25 @@ const FIS_TYPE_REG_H2D: u8 = 0x27;
 const FIS_REG_H2D_C: u8 = 1 << 7;
 
 const SECTOR_SIZE: usize = 512;
+const PAGE: u64 = 4096;
+const SLOT: u32 = 0;
+const TABLE_STRIDE: u64 = 0x100;
 
+/// Port command-list header (32 bytes), documented in AHCI 1.3 §4.2.1.
 #[repr(C, align(128))]
 struct CommandHeader {
-    cfl_w_a: u16, // cfl (bits 0-4), r (5), w (6), a (7), reserved (8-15)
+    /// DW0: CFL(4:0) A(5) W(6) P(7) R(8) B(9) C(10) rsvd(11) PMP(15:12) | PRDTL(31:16)
+    flags: u16,
     prdtl: u16,
-    prdbc: u16,
+    /// DW1: physical region descriptor byte count transferred (host-written).
+    prdbc: u32,
+    /// DW2/DW3: command table base address (128-byte aligned).
     ctba: u32,
     ctbau: u32,
     _rsvd: [u32; 4],
 }
 
+/// One physical region descriptor (16 bytes).
 #[repr(C, align(16))]
 struct PrdtEntry {
     dba: u32,
@@ -65,360 +88,429 @@ struct PrdtEntry {
     dbc: u32,
 }
 
-#[repr(C, align(256))]
+/// Command table: CFIS (64 B) + ACMD/reserved (64 B) + PRDT table at offset 0x80.
+#[repr(C, align(128))]
 struct CommandTable {
     cfis: [u8; 64],
-    _rsvd: [u8; 16],
+    _reserved: [u8; 64],
     prdt: [PrdtEntry; 8],
 }
 
+/// A fully initialised AHCI port plus the DMA frames backing it.
+#[derive(Clone, Copy)]
 pub struct AhciPort {
     base: u64,
     clb_phys: u64,
+    fb_phys: u64,
+    ct_phys: u64,
+    dma_phys: u64,
 }
 
 impl AhciPort {
     fn read32(&self, off: u64) -> u32 {
         unsafe { read_volatile((self.base + off) as *const u32) }
     }
+
     fn write32(&self, off: u64, val: u32) {
         unsafe {
             write_volatile((self.base + off) as *mut u32, val);
         }
     }
 
-    fn start(&self) {
+    /// Probes the first AHCI controller with an attached SATA disk and brings
+    /// the port up for polled DMA.
+    fn probe() -> Option<AhciPort> {
+        let mut result: Option<AhciPort> = None;
+        pci::for_each(|dev| {
+            if result.is_some() {
+                return;
+            }
+            if dev.class != pci::CLASS_MASS_STORAGE || dev.subclass != 6 || dev.prog_if != 1 {
+                return;
+            }
+            let low = unsafe { pci::config_read32(dev.bus, dev.device, dev.function, PCI_BAR5) };
+            let high = unsafe { pci::config_read32(dev.bus, dev.device, dev.function, PCI_BAR6) };
+            if low & 1 != 0 || low & 0xFFFF_FFF0 == 0 {
+                return;
+            }
+            let phys = (u64::from(high) << 32) | u64::from(low & 0xFFFF_FFF0);
+            let Some(base) = paging::map_mmio_page(phys) else {
+                return;
+            };
+
+            // Enable memory decoding + bus mastering and AHCI mode.
+            let command =
+                unsafe { pci::config_read32(dev.bus, dev.device, dev.function, PCI_COMMAND) };
+            unsafe {
+                pci::config_write32(
+                    dev.bus,
+                    dev.device,
+                    dev.function,
+                    PCI_COMMAND,
+                    command | 0x06,
+                );
+                let ghc = read_volatile((base + GHC) as *const u32);
+                write_volatile((base + GHC) as *mut u32, ghc | GHC_AE);
+            }
+
+            let pi = unsafe { read_volatile((base + 0x0C) as *const u32) };
+            for index in 0..32u32 {
+                if pi & (1 << index) == 0 {
+                    continue;
+                }
+                let port_base = base + 0x100 + u64::from(index) * 0x80;
+                let ssts = unsafe { read_volatile((port_base + PX_SSTS) as *const u32) };
+                let sig = unsafe { read_volatile((port_base + PX_SIG) as *const u32) };
+                if ssts & SSTS_DET_MASK != SSTS_DET_PRESENT
+                    || ssts & SSTS_IPM_MASK != SSTS_IPM_ACTIVE
+                    || sig != SIG_ATA
+                {
+                    continue;
+                }
+
+                let (Some(clb_phys), Some(fb_phys), Some(ct_phys), Some(dma_phys)) = (
+                    paging::alloc_dma_pages(1),
+                    paging::alloc_dma_pages(1),
+                    paging::alloc_dma_pages(1),
+                    paging::alloc_dma_pages(1),
+                ) else {
+                    continue;
+                };
+                let port = AhciPort {
+                    base: port_base,
+                    clb_phys,
+                    fb_phys,
+                    ct_phys,
+                    dma_phys,
+                };
+                port.init_registers();
+                if port.start() {
+                    result = Some(port);
+                } else {
+                    port.stop();
+                }
+                return;
+            }
+        });
+        result
+    }
+
+    /// Zeroes the command list / FIS / command-table frames and programs the
+    /// port registers while the port is halted.
+    fn init_registers(&self) {
+        let hhdm = frame::hhdm_offset();
+        // The command list is 1 KiB, the received-FIS area 256 B; zero whole pages.
+        unsafe {
+            ((self.clb_phys + hhdm) as *mut u8).write_bytes(0, PAGE as usize);
+            ((self.fb_phys + hhdm) as *mut u8).write_bytes(0, PAGE as usize);
+            ((self.ct_phys + hhdm) as *mut u8).write_bytes(0, PAGE as usize);
+        }
+
+        // The port must be fully stopped before CLB/FB are reprogrammed.
+        self.stop();
+
+        self.write32(PX_CLB, self.clb_phys as u32);
+        self.write32(PX_CLBU, (self.clb_phys >> 32) as u32);
+        self.write32(PX_FB, self.fb_phys as u32);
+        self.write32(PX_FBU, (self.fb_phys >> 32) as u32);
+        self.write32(PX_IS, u32::MAX);
+        self.write32(PX_SERR, u32::MAX);
+        // Polled operation: keep the port interrupt line quiet.
+        self.write32(PX_IE, 0);
+    }
+
+    /// Starts the port (FRE then ST) and waits for the device to become ready.
+    fn start(&self) -> bool {
         let cmd = self.read32(PX_CMD);
         self.write32(PX_CMD, cmd | PX_CMD_FRE);
-        while self.read32(PX_CMD) & PX_CMD_CR != 0 {
+        for _ in 0..200_000 {
+            if self.read32(PX_CMD) & PX_CMD_FR == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
         self.write32(PX_CMD, cmd | PX_CMD_FRE | PX_CMD_ST);
-        // Enable port interrupts (DHRS | DMPS | PRCS | UFS | SDBS | DPS | PCS)
-        self.write32(PX_IE, 0xFFFF_FFFF);
-        // Wait for the port to be ready (D2H Register FIS received)
-        for _ in 0..1_000_000 {
-            let tfd = self.read32(PX_TFD);
-            if tfd & 0x80 == 0 && tfd & 0x08 != 0 {
+        for _ in 0..200_000 {
+            let cmd_now = self.read32(PX_CMD);
+            if cmd_now & PX_CMD_CR == 0 && cmd_now & PX_CMD_FR == 0 {
                 break;
             }
             core::hint::spin_loop();
         }
+        // Device ready == BSY cleared.
+        for _ in 0..200_000 {
+            if self.read32(PX_TFD) & TFD_BSY == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
     }
 
+    /// Halts the engine (ST then FRE) and waits for the HBA to acknowledge.
     fn stop(&self) {
         let cmd = self.read32(PX_CMD);
-        self.write32(PX_CMD, cmd & !(PX_CMD_ST | PX_CMD_FRE));
-        while self.read32(PX_CMD) & (PX_CMD_CR | PX_CMD_FR) != 0 {
-            core::hint::spin_loop();
-        }
-    }
-
-    fn issue_cmd(&self, slot: u32, cmd_fis: &[u8; 64], prdt: &[PrdtEntry]) -> Result<(), ()> {
-        let hhdm = frame::hhdm_offset();
-        let clb_virt = self.clb_phys + hhdm;
-        let hdr = clb_virt as *mut CommandHeader;
-        let tbl_phys = self.clb_phys + 0x80 + 0x80 * u64::from(slot);
-        let tbl_virt = tbl_phys + hhdm;
-        let ct = tbl_virt as *mut CommandTable;
-
-        // Wait for port to be ready (BSY=0, DRQ=0)
-        for _ in 0..1_000_000 {
-            let tfd = self.read32(PX_TFD);
-            if tfd & 0x88 == 0 {
+        self.write32(PX_CMD, cmd & !PX_CMD_ST);
+        for _ in 0..200_000 {
+            if self.read32(PX_CMD) & PX_CMD_CR == 0 {
                 break;
             }
             core::hint::spin_loop();
         }
-
-        // Clear port interrupt status before issuing command
-        self.write32(PX_IS, u32::MAX);
-
-        unsafe {
-            let hdr_ptr = hdr.add(slot as usize);
-            // cfl = 5 (5 DWORDS for register H2D FIS), w = 1 for write, 0 for read
-            let is_write = cmd_fis[2] == CMD_WRITE_DMA_EXT;
-            let cfl_w = (5u16) | (if is_write { 1 << 6 } else { 0 });
-            (*hdr_ptr).cfl_w_a = cfl_w;
-            (*hdr_ptr).prdtl = prdt.len() as u16;
-            (*hdr_ptr).ctba = tbl_phys as u32;
-            (*hdr_ptr).ctbau = (tbl_phys >> 32) as u32;
-            core::ptr::copy_nonoverlapping(cmd_fis.as_ptr(), (*ct).cfis.as_mut_ptr(), 64);
-            core::ptr::copy_nonoverlapping(prdt.as_ptr(), (*ct).prdt.as_mut_ptr(), prdt.len());
+        let cmd = self.read32(PX_CMD);
+        self.write32(PX_CMD, cmd & !PX_CMD_FRE);
+        for _ in 0..200_000 {
+            if self.read32(PX_CMD) & PX_CMD_FR == 0 {
+                break;
+            }
+            core::hint::spin_loop();
         }
+    }
 
-        self.write32(PX_CI, 1 << slot);
+    /// Issues a single command (optionally with one PRDT entry) and polls the
+    /// command-issue bit until the HBA retires it.
+    ///
+    /// `dma` is `(physical_address, byte_count)` for data commands.
+    fn issue(&self, fis: &[u8; 64], is_write: bool, dma: Option<(u64, u32)>) -> Result<(), ()> {
+        // Wait for BSY to clear before touching the command slot.
+        for _ in 0..200_000 {
+            if self.read32(PX_TFD) & TFD_BSY == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.write32(PX_IS, u32::MAX);
+        self.write32(PX_SERR, u32::MAX);
 
-        const LIMIT: u32 = 10_000_000;
-        for _ in 0..LIMIT {
-            let ci = self.read32(PX_CI);
-            if ci & (1 << slot) == 0 {
+        let hhdm = frame::hhdm_offset();
+        let ct_phys = self.ct_phys + TABLE_STRIDE * u64::from(SLOT);
+        let ct = (ct_phys + hhdm) as *mut CommandTable;
+        let hdr = (self.clb_phys + hhdm + u64::from(SLOT) * 32) as *mut CommandHeader;
+
+        let prdt_len = if let Some((phys, bytes)) = dma {
+            let entry = PrdtEntry {
+                dba: phys as u32,
+                dbau: (phys >> 32) as u32,
+                _rsvd: 0,
+                // DBC = byte count - 1; bit 31 = interrupt on completion.
+                dbc: 0x8000_0000 | (bytes.clamp(1, 0x0040_0000) - 1),
+            };
+            // SAFETY: `ct` points at the zeroed command-table frame owned by this port.
+            unsafe { (*ct).prdt[0] = entry };
+            1u16
+        } else {
+            0u16
+        };
+
+        // SAFETY: `ct`/`hdr` point into DMA frames owned by this port and the
+        // port has been halted, so no concurrent HBA access can observe a torn
+        // write.
+        unsafe {
+            core::ptr::copy_nonoverlapping(fis.as_ptr(), (*ct).cfis.as_mut_ptr(), 64);
+            let flags: u16 = 5u16 | if is_write { 1 << 6 } else { 0 };
+            (*hdr).flags = flags;
+            (*hdr).prdtl = prdt_len;
+            (*hdr).prdbc = 0;
+            (*hdr).ctba = ct_phys as u32;
+            (*hdr).ctbau = (ct_phys >> 32) as u32;
+        }
+        // Ensure the header/table are visible before ringing the doorbell.
+        fence(Ordering::SeqCst);
+
+        self.write32(PX_CI, 1 << SLOT);
+
+        for _ in 0..2_000_000 {
+            if self.read32(PX_CI) & (1 << SLOT) == 0 {
                 let tfd = self.read32(PX_TFD);
-                if tfd & 0x81 != 0 {
+                let is = self.read32(PX_IS);
+                self.write32(PX_IS, u32::MAX);
+                // Task-file error or interface fatal error => failed command.
+                if tfd & (TFD_ERR | TFD_DF) != 0 || is & 0x4000_0000 != 0 {
                     return Err(());
                 }
-                // Clear port interrupt status
-                self.write32(PX_IS, u32::MAX);
                 return Ok(());
             }
             core::hint::spin_loop();
         }
-        // Timeout - dump debug info
+
         let is = self.read32(PX_IS);
         let tfd = self.read32(PX_TFD);
-        let _ = (is, tfd);
+        kprintln!(
+            "[zeld-kernel] AHCI issue timeout: IS={:#x} TFD={:#x} CI={:#x}",
+            is,
+            tfd,
+            self.read32(PX_CI)
+        );
         Err(())
     }
 
-    fn build_read_fis(&self, lba: u32, count: u16, out: &mut [u8; 64]) {
-        out.fill(0);
-        out[0] = FIS_TYPE_REG_H2D;
-        out[1] = FIS_REG_H2D_C | 0x80;
-        out[2] = CMD_READ_DMA_EXT;
-        out[3] = 0;
-        out[4] = lba as u8;
-        out[5] = (lba >> 8) as u8;
-        out[6] = (lba >> 16) as u8;
-        out[7] = (lba >> 24) as u8 | 0x40;
-        out[8] = (lba >> 24) as u8;
-        out[9] = 0;
-        out[10] = 0;
-        out[11] = 0;
-        out[12] = count as u8;
-        out[13] = (count >> 8) as u8;
-        out[14] = 0;
-        out[15] = 0;
-    }
-
-    fn build_write_fis(&self, lba: u32, count: u16, out: &mut [u8; 64]) {
-        out.fill(0);
-        out[0] = FIS_TYPE_REG_H2D;
-        out[1] = FIS_REG_H2D_C | 0x80;
-        out[2] = CMD_WRITE_DMA_EXT;
-        out[3] = 0;
-        out[4] = lba as u8;
-        out[5] = (lba >> 8) as u8;
-        out[6] = (lba >> 16) as u8;
-        out[7] = (lba >> 24) as u8 | 0x40;
-        out[8] = (lba >> 24) as u8;
-        out[9] = 0;
-        out[10] = 0;
-        out[11] = 0;
-        out[12] = count as u8;
-        out[13] = (count >> 8) as u8;
-        out[14] = 0;
-        out[15] = 0;
-    }
-
-    fn build_flush_fis(&self, out: &mut [u8; 64]) {
-        out.fill(0);
-        out[0] = FIS_TYPE_REG_H2D;
-        out[1] = FIS_REG_H2D_C | 0x80;
-        out[2] = CMD_FLUSH_CACHE_EXT;
-    }
-
-    fn read_sector_dma(&self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), ()> {
-        let dma_phys = paging::alloc_dma_pages(1).ok_or(())?;
-        let dma_virt = dma_phys + crate::mm::frame::hhdm_offset();
-        let mut prdt = [PrdtEntry {
-            dba: 0,
-            dbau: 0,
-            _rsvd: 0,
-            dbc: 0x8000_0000u32 | (SECTOR_SIZE as u32 - 1),
-        }; 1];
-        prdt[0].dba = dma_phys as u32;
-        prdt[0].dbau = (dma_phys >> 32) as u32;
+    fn read_sector_into(&self, lba: u64, out: &mut [u8; SECTOR_SIZE]) -> Result<(), ()> {
+        let phys = self.dma_phys;
         let mut fis = [0u8; 64];
-        self.build_read_fis(lba, 1, &mut fis);
-        self.issue_cmd(0, &fis, &prdt)?;
+        build_rw_fis(&mut fis, CMD_READ_DMA_EXT, lba, 1);
+        self.issue(&fis, false, Some((phys, SECTOR_SIZE as u32)))?;
+        let virt = phys + frame::hhdm_offset();
         unsafe {
-            core::ptr::copy_nonoverlapping(dma_virt as *const u8, buf.as_mut_ptr(), SECTOR_SIZE)
-        };
-        let _ = frame::free_frame(dma_phys);
+            core::ptr::copy_nonoverlapping(virt as *const u8, out.as_mut_ptr(), SECTOR_SIZE);
+        }
         Ok(())
     }
 
-    fn write_sector_dma(&self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
-        let dma_phys = paging::alloc_dma_pages(1).ok_or(())?;
-        let dma_virt = dma_phys + frame::hhdm_offset();
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dma_virt as *mut u8, SECTOR_SIZE) };
-        let mut prdt = [PrdtEntry {
-            dba: 0,
-            dbau: 0,
-            _rsvd: 0,
-            dbc: 0x8000_0000u32 | (SECTOR_SIZE as u32 - 1),
-        }; 1];
-        prdt[0].dba = dma_phys as u32;
-        prdt[0].dbau = (dma_phys >> 32) as u32;
-        let mut fis = [0u8; 64];
-        self.build_write_fis(lba, 1, &mut fis);
-        self.issue_cmd(0, &fis, &prdt)?;
-        let _ = frame::free_frame(dma_phys);
-        Ok(())
-    }
-
-    fn flush_cache(&self) -> Result<(), ()> {
-        let mut fis = [0u8; 64];
-        self.build_flush_fis(&mut fis);
-        self.issue_cmd(0, &fis, &[])
-    }
-}
-
-pub fn find_ahci_port() -> Option<AhciPort> {
-    let mut found: Option<(u64, u64)> = None;
-    pci::for_each(|dev| {
-        if dev.class != pci::CLASS_MASS_STORAGE || dev.subclass != 6 || dev.prog_if != 1 {
-            return;
-        }
-        let low = unsafe { pci::config_read32(dev.bus, dev.device, dev.function, PCI_BAR5) };
-        let high = unsafe { pci::config_read32(dev.bus, dev.device, dev.function, PCI_BAR6) };
-        if low & 1 != 0 || low & 0xFFFF_FFF0 == 0 {
-            return;
-        }
-        let phys = ((high as u64) << 32) | (low & 0xFFFF_FFF0) as u64;
-        let Some(base) = paging::map_mmio_page(phys) else {
-            return;
-        };
+    fn write_sector_from(&self, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
+        let phys = self.dma_phys;
+        let virt = phys + frame::hhdm_offset();
         unsafe {
-            let ghc = read_volatile((base + 0x04) as *const u32);
-            write_volatile((base + 0x04) as *mut u32, ghc | GHC_AE);
-            let pi = read_volatile((base + 0x0C) as *const u32);
-            for i in 0..32 {
-                if pi & (1 << i) == 0 {
-                    continue;
-                }
-                let port_base = base + 0x100 + (i as u64) * 0x80;
-                let ssts = read_volatile((port_base + PX_SSTS) as *const u32);
-                if ssts & (SSTS_DET_PRESENT | SSTS_IPM_ACTIVE)
-                    == (SSTS_DET_PRESENT | SSTS_IPM_ACTIVE)
-                {
-                    let sig = read_volatile((port_base + PX_SIG) as *const u32);
-                    if sig == 0x0000_0101 {
-                        let Some(clb_phys) = paging::alloc_dma_pages(1) else {
-                            continue;
-                        };
-                        let Some(fb_phys) = paging::alloc_dma_pages(1) else {
-                            continue;
-                        };
-                        write_volatile((port_base + PX_CLB) as *mut u32, clb_phys as u32);
-                        write_volatile((port_base + PX_CLBU) as *mut u32, (clb_phys >> 32) as u32);
-                        write_volatile((port_base + PX_FB) as *mut u32, fb_phys as u32);
-                        write_volatile((port_base + PX_FBU) as *mut u32, (fb_phys >> 32) as u32);
-                        write_volatile((port_base + PX_IS) as *mut u32, u32::MAX);
-                        // Enable global HBA interrupt
-                        let ghc = read_volatile((base + GHC) as *const u32);
-                        write_volatile((base + GHC) as *mut u32, ghc | GHC_IE);
-                        found = Some((port_base, clb_phys));
-                    }
-                }
-            }
+            core::ptr::copy_nonoverlapping(data.as_ptr(), virt as *mut u8, SECTOR_SIZE);
         }
-    });
-    found.map(|(base, clb_phys)| AhciPort { base, clb_phys })
+        let mut fis = [0u8; 64];
+        build_rw_fis(&mut fis, CMD_WRITE_DMA_EXT, lba, 1);
+        self.issue(&fis, true, Some((phys, SECTOR_SIZE as u32)))
+    }
+
+    fn flush(&self) -> Result<(), ()> {
+        let mut fis = [0u8; 64];
+        build_rw_fis(&mut fis, CMD_FLUSH_CACHE_EXT, 0, 0);
+        // Non-data command: no DMA direction, no PRDT.
+        self.issue(&fis, false, None)
+    }
 }
 
-pub fn run_disk_gate_ahci() -> Result<super::ata::DiskGateReport, super::ata::AtaError> {
-    let port = find_ahci_port().ok_or(super::ata::AtaError::NoDrive)?;
-    port.start();
+/// Builds a Register Host-to-Device FIS for an LBA48 DMA command.
+fn build_rw_fis(out: &mut [u8; 64], command: u8, lba: u64, count: u16) {
+    out.fill(0);
+    out[0] = FIS_TYPE_REG_H2D;
+    out[1] = FIS_REG_H2D_C | 0x80;
+    out[2] = command;
+    out[4] = lba as u8;
+    out[5] = (lba >> 8) as u8;
+    out[6] = (lba >> 16) as u8;
+    // Device register: LBA mode (bit 6). LBA[27:24] follows in byte 8 for LBA48.
+    out[7] = 0x40;
+    out[8] = (lba >> 24) as u8;
+    out[9] = (lba >> 32) as u8;
+    out[10] = (lba >> 40) as u8;
+    out[12] = count as u8;
+    out[13] = (count >> 8) as u8;
+}
 
-    // Use known disk size from the virtual disk image (36 MiB = 73728 sectors)
-    // The test disk is created with a known size by xtask.
-    const TEST_LBA: u32 = 73727; // Last sector of 36 MiB disk
-    const TEST_LBA28_SECTORS: u32 = 73728;
+static PORT: IrqSpinLock<Option<AhciPort>> = IrqSpinLock::new(None);
 
-    let mut original = [0u8; SECTOR_SIZE];
-    kprintln!("[zeld-kernel] AHCI disk gate: reading original sector LBA={TEST_LBA}");
-    port.read_sector_dma(TEST_LBA, &mut original).map_err(|_| {
-        kprintln!("[zeld-kernel] AHCI disk gate: read original timeout");
-        super::ata::AtaError::Timeout
-    })?;
-    kprintln!("[zeld-kernel] AHCI disk gate: read original ok");
-
-    let mut pattern = [0u8; SECTOR_SIZE];
-    for (i, b) in pattern.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(31).wrapping_add(0xA5);
+fn ensure_port() -> Option<AhciPort> {
+    let mut guard = PORT.lock();
+    if let Some(port) = *guard {
+        return Some(port);
     }
-    kprintln!("[zeld-kernel] AHCI disk gate: writing pattern to LBA={TEST_LBA}");
-    port.write_sector_dma(TEST_LBA, &pattern).map_err(|_| {
-        kprintln!("[zeld-kernel] AHCI disk gate: write pattern timeout");
-        super::ata::AtaError::Timeout
-    })?;
-    kprintln!("[zeld-kernel] AHCI disk gate: write pattern ok");
+    let port = AhciPort::probe()?;
+    *guard = Some(port);
+    Some(port)
+}
 
-    let mut readback = [0u8; SECTOR_SIZE];
-    kprintln!("[zeld-kernel] AHCI disk gate: reading back pattern from LBA={TEST_LBA}");
-    port.read_sector_dma(TEST_LBA, &mut readback).map_err(|_| {
-        kprintln!("[zeld-kernel] AHCI disk gate: readback timeout");
-        super::ata::AtaError::Timeout
-    })?;
-    kprintln!("[zeld-kernel] AHCI disk gate: readback ok");
-    let write_verified = readback == pattern;
+fn invalidate_port() {
+    let mut guard = PORT.lock();
+    if let Some(port) = *guard {
+        port.stop();
+    }
+    *guard = None;
+}
 
-    kprintln!("[zeld-kernel] AHCI disk gate: restoring original sector LBA={TEST_LBA}");
-    port.write_sector_dma(TEST_LBA, &original).map_err(|_| {
-        kprintln!("[zeld-kernel] AHCI disk gate: restore timeout");
-        super::ata::AtaError::Timeout
-    })?;
-    kprintln!("[zeld-kernel] AHCI disk gate: restore ok");
-    kprintln!("[zeld-kernel] AHCI disk gate: verifying restore from LBA={TEST_LBA}");
-    port.read_sector_dma(TEST_LBA, &mut readback).map_err(|_| {
-        kprintln!("[zeld-kernel] AHCI disk gate: verify restore timeout");
-        super::ata::AtaError::Timeout
-    })?;
-    kprintln!("[zeld-kernel] AHCI disk gate: verify restore ok");
-    let restore_verified = readback == original;
+/// Reads one 512-byte sector through AHCI DMA.
+#[allow(clippy::result_unit_err)]
+pub fn read_sector(lba: u32, out: &mut [u8]) -> Result<(), ()> {
+    if out.len() != SECTOR_SIZE {
+        return Err(());
+    }
+    let port = ensure_port().ok_or(())?;
+    let mut buf = [0u8; SECTOR_SIZE];
+    match port.read_sector_into(u64::from(lba), &mut buf) {
+        Ok(()) => {
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        Err(()) => {
+            invalidate_port();
+            Err(())
+        }
+    }
+}
 
-    port.flush_cache().ok();
-    port.stop();
+/// Writes one 512-byte sector through AHCI DMA and flushes the cache.
+#[allow(clippy::result_unit_err)]
+pub fn write_sector(lba: u32, data: &[u8]) -> Result<(), ()> {
+    if data.len() != SECTOR_SIZE {
+        return Err(());
+    }
+    let port = ensure_port().ok_or(())?;
+    let mut buf = [0u8; SECTOR_SIZE];
+    buf.copy_from_slice(data);
+    match port.write_sector_from(u64::from(lba), &buf) {
+        Ok(()) => {
+            port.flush().ok();
+            Ok(())
+        }
+        Err(()) => {
+            invalidate_port();
+            Err(())
+        }
+    }
+}
 
-    if !write_verified || !restore_verified {
+fn read_gpt_last_lba() -> Result<(u32, u32), super::ata::AtaError> {
+    let mut gpt = [0u8; SECTOR_SIZE];
+    read_sector(1, &mut gpt).map_err(|()| super::ata::AtaError::DeviceFault)?;
+    if &gpt[0..8] != b"EFI PART" {
         return Err(super::ata::AtaError::DeviceFault);
     }
+    let alternate = u64::from_le_bytes(gpt[32..40].try_into().unwrap_or([0; 8]));
+    let last_usable = u64::from_le_bytes(gpt[48..56].try_into().unwrap_or([0; 8]));
+    let total_sectors = alternate
+        .checked_add(1)
+        .filter(|v| *v <= u64::from(u32::MAX))
+        .ok_or(super::ata::AtaError::DeviceFault)?;
+    let tested = if last_usable != 0 {
+        last_usable
+    } else {
+        alternate.saturating_sub(1)
+    };
+    Ok((tested.min(u64::from(u32::MAX)) as u32, total_sectors as u32))
+}
 
-    // Use a generic model since we can't read IDENTIFY via DMA
-    let model = "Zeld Test Disk (AHCI)".into();
+/// Reads, overwrites, verifies, then restores the last usable disk sector via
+/// AHCI DMA, proving the full driver->HBA->device->driver path.
+pub fn run_disk_gate_ahci() -> Result<super::ata::DiskGateReport, super::ata::AtaError> {
+    use super::ata::{AtaError, DiskGateReport};
 
-    Ok(super::ata::DiskGateReport {
-        model,
-        lba28_sectors: TEST_LBA28_SECTORS,
-        tested_lba: TEST_LBA,
+    if ensure_port().is_none() {
+        return Err(AtaError::NoDrive);
+    }
+
+    let (tested_lba, total_sectors) = read_gpt_last_lba()?;
+
+    let mut original = [0u8; SECTOR_SIZE];
+    read_sector(tested_lba, &mut original).map_err(|()| AtaError::DeviceFault)?;
+
+    let mut pattern = [0u8; SECTOR_SIZE];
+    for (i, byte) in pattern.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(31).wrapping_add(0xA5);
+    }
+    write_sector(tested_lba, &pattern).map_err(|()| AtaError::DeviceFault)?;
+
+    let mut readback = [0u8; SECTOR_SIZE];
+    read_sector(tested_lba, &mut readback).map_err(|()| AtaError::DeviceFault)?;
+    let write_verified = readback == pattern;
+
+    write_sector(tested_lba, &original).map_err(|()| AtaError::DeviceFault)?;
+    read_sector(tested_lba, &mut readback).map_err(|()| AtaError::DeviceFault)?;
+    let restore_verified = readback == original;
+
+    if !write_verified || !restore_verified {
+        return Err(AtaError::DeviceFault);
+    }
+
+    Ok(DiskGateReport {
+        model: alloc::string::String::from("ahci-sata"),
+        lba28_sectors: total_sectors,
+        tested_lba,
         write_verified,
         restore_verified,
     })
-}
-
-/// Simple read sector using AHCI (for FAT32 and other consumers).
-/// Finds the first available AHCI SATA port and reads one sector.
-#[allow(clippy::result_unit_err)]
-pub fn read_sector(lba: u32, out: &mut [u8]) -> Result<(), ()> {
-    if out.len() != 512 {
-        return Err(());
-    }
-    let mut buf = [0u8; 512];
-    let port = find_ahci_port().ok_or(())?;
-    port.start();
-    let res = port.read_sector_dma(lba, &mut buf);
-    port.flush_cache().ok();
-    port.stop();
-    if res.is_ok() {
-        out.copy_from_slice(&buf);
-    }
-    res
-}
-
-/// Simple write sector using AHCI (for FAT32 and other consumers).
-/// Finds the first available AHCI SATA port and writes one sector.
-#[allow(clippy::result_unit_err)]
-pub fn write_sector(lba: u32, data: &[u8]) -> Result<(), ()> {
-    if data.len() != 512 {
-        return Err(());
-    }
-    let port = find_ahci_port().ok_or(())?;
-    port.start();
-    let mut buf = [0u8; 512];
-    buf.copy_from_slice(data);
-    let res = port.write_sector_dma(lba, &buf);
-    port.flush_cache().ok();
-    port.stop();
-    res
 }
